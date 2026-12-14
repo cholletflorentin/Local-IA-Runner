@@ -87,6 +87,10 @@ namespace LocalAIApp
         private long _contextSegmentGeneratedTokens;
         private int _contextCompactionTargetThroughIndex;
         private bool _isContextCompacting;
+        private bool _automaticContextCompactionAttempted;
+        private bool _resumeAfterContextCompaction;
+        private Message? _contextCompactionRetryMessage;
+        private bool _lastGenerationGoalMode;
         private bool _conversationTitleRequestPending = false;
         private int? _editingMessageIndex;
         private readonly Dictionary<string, string> _pendingConversationTitleFiles = new(StringComparer.Ordinal);
@@ -305,6 +309,7 @@ namespace LocalAIApp
                 LoadAppSettings();
                 _inputPanel.SetGoalModeEnabled(!_appSettings.UltraLiteMode);
                 _inputPanel.SetShowGenerationSpeed(_appSettings.ShowGenerationSpeed);
+                UpdateChatSpeechCapability();
                 ThemeColors.SetDarkMode(_appSettings.DarkMode);
                 UpdateTheme();
                 LoadSavedModelsFolder();
@@ -631,7 +636,7 @@ namespace LocalAIApp
                                 _selectedModelName = "";
                                 _supportsLlamaCppSpeech = false;
                                 _llamaCppVoices.Clear();
-                                _chatPanel.SetSpeechCapability(false);
+                                UpdateChatSpeechCapability();
                                 _inputPanel.SetModelSelected(false);
                                 _statusBar.SetModel("Aucun modèle");
                             }
@@ -974,7 +979,7 @@ namespace LocalAIApp
             {
                 _supportsLlamaCppSpeech = false;
                 _llamaCppVoices.Clear();
-                _chatPanel.SetSpeechCapability(false);
+                UpdateChatSpeechCapability();
                 CancelMessageEdit(restoreDraft: true);
                 if (_preserveConversationOnModelChange)
                 {
@@ -1376,12 +1381,21 @@ namespace LocalAIApp
                     {
                         _supportsLlamaCppSpeech = false;
                         _llamaCppVoices.Clear();
-                        _chatPanel.SetSpeechCapability(false);
+                        UpdateChatSpeechCapability();
                         System.Diagnostics.Debug.WriteLine("[llama.cpp voice capabilities] " + exception.Message);
                     }));
                 }
             });
         }
+
+        private bool HasConfiguredVoiceOutputModel()
+        {
+            var modelPath = (_appSettings.VoiceOutputModelPath ?? "").Trim();
+            return modelPath.Length > 0 && File.Exists(modelPath);
+        }
+
+        private void UpdateChatSpeechCapability() =>
+            _chatPanel?.SetSpeechCapability(_supportsLlamaCppSpeech || HasConfiguredVoiceOutputModel());
 
         private void OnSpeakMessageRequested(int messageIndex)
         {
@@ -1417,13 +1431,13 @@ namespace LocalAIApp
                 File.Exists(attachment.Path));
             if (existingAudio != null)
             {
+                _chatPanel.SetSpeechPending(messageIndex, false);
+                _speechAutoPlayMessageIndices.Remove(messageIndex);
                 PlayVoiceAudio(existingAudio.Path);
                 return;
             }
 
-            var configuredOutputModel = _currentConversationIsVoice
-                ? (_appSettings.VoiceOutputModelPath ?? "").Trim()
-                : "";
+            var configuredOutputModel = (_appSettings.VoiceOutputModelPath ?? "").Trim();
             var useConfiguredOutputModel = configuredOutputModel.Length > 0 && File.Exists(configuredOutputModel);
             var useCurrentModelTts = _supportsLlamaCppSpeech && !string.IsNullOrWhiteSpace(_selectedModelPath);
             if (!useConfiguredOutputModel && !useCurrentModelTts)
@@ -2038,6 +2052,10 @@ namespace LocalAIApp
                             if (TryStartComparisonSecondGeneration(msg, streamError))
                                 break;
 
+                            if (TryStartAutomaticContextCompactionAfterError(streamError, msg.Cancelled, generationTimedOut))
+                                break;
+                            _automaticContextCompactionAttempted = false;
+
                             // A stream_end is terminal even if WebView rendering fails.
                             // Unlock the composer before finalizing the visual message.
                             _isGenerating = false;
@@ -2176,7 +2194,7 @@ namespace LocalAIApp
                             {
                                 _supportsLlamaCppSpeech = msg.SupportsSpeech == true;
                                 _llamaCppVoices = msg.Voices?.ToObject<List<string>>() ?? new List<string>();
-                                _chatPanel.SetSpeechCapability(_supportsLlamaCppSpeech);
+                                UpdateChatSpeechCapability();
                                 if (!string.IsNullOrWhiteSpace(msg.Content))
                                     Log("llama.cpp voice capability lookup: " + msg.Content);
                             }
@@ -2663,6 +2681,30 @@ namespace LocalAIApp
             if (string.IsNullOrWhiteSpace(text))
                 text = attachments.Count == 1 ? "Analyse le fichier joint." : "Analyse les fichiers joints.";
 
+            _lastGenerationGoalMode = goalMode && !compareEnabled;
+            var retryMessage = _contextCompactionRetryMessage;
+            var retryingAfterAutomaticCompaction = retryMessage != null &&
+                ReferenceEquals(_currentConversation.LastOrDefault(), retryMessage) &&
+                string.Equals(retryMessage.Content ?? "", text, StringComparison.Ordinal) &&
+                AttachmentsMatch(retryMessage.Attachments, attachments);
+
+            if (!retryingAfterAutomaticCompaction && _editingMessageIndex == null &&
+                !goalMode && !compareEnabled && !_automaticContextCompactionAttempted &&
+                ShouldAutomaticallyCompactContextBeforeSend(text, attachments))
+            {
+                _resumeAfterContextCompaction = true;
+                _contextCompactionRetryMessage = null;
+                _automaticContextCompactionAttempted = true;
+                StartContextCompaction(automatic: true);
+                return;
+            }
+
+            if (retryingAfterAutomaticCompaction)
+                _contextCompactionRetryMessage = null;
+            else if (retryMessage != null)
+                _contextCompactionRetryMessage = null;
+            _resumeAfterContextCompaction = false;
+
             if (_editingMessageIndex is int editIndex)
             {
                 if (editIndex < 0 || editIndex >= _currentConversation.Count ||
@@ -2687,7 +2729,7 @@ namespace LocalAIApp
                 _editingMessageIndex = null;
                 _inputPanel.EndMessageEdit(restoreDraft: false);
             }
-            else
+            else if (!retryingAfterAutomaticCompaction)
             {
                 _currentConversation.Add(new Message
                 {
@@ -3314,7 +3356,104 @@ namespace LocalAIApp
                 StartContextCompaction();
         }
 
-        private void StartContextCompaction()
+        private bool ShouldAutomaticallyCompactContextBeforeSend(string text, List<ChatAttachment> attachments)
+        {
+            var contextCapacity = GetCurrentConversationContextSize();
+            if (contextCapacity <= 0 || _currentConversationContextTokensUsed is not int usedTokens ||
+                !HasUncompactedHistoryToCompact(_currentConversation.Count, recentMessagesToKeep: 2))
+                return false;
+
+            var estimatedIncomingTokens = Math.Max(0, (text?.Length ?? 0) + 2) / 3 + 64L +
+                Math.Max(0, attachments?.Count ?? 0) * 512L;
+            var projectedUsage = (long)usedTokens + estimatedIncomingTokens;
+            return projectedUsage >= Math.Ceiling(contextCapacity * 0.82);
+        }
+
+        private bool HasUncompactedHistoryToCompact(int messageCount, int recentMessagesToKeep)
+        {
+            var targetThroughIndex = Math.Max(0, messageCount - recentMessagesToKeep);
+            var alreadyCompactedThrough = Math.Clamp(
+                _currentConversationSummaryThroughMessageIndex, 0, targetThroughIndex);
+            return targetThroughIndex > alreadyCompactedThrough &&
+                _currentConversation
+                    .Skip(alreadyCompactedThrough)
+                    .Take(targetThroughIndex - alreadyCompactedThrough)
+                    .Any(message => !message.IsComparisonSecondary &&
+                                    (message.Role is "user" or "assistant") &&
+                                    (!string.IsNullOrWhiteSpace(message.Content) || message.Attachments?.Count > 0));
+        }
+
+        private static bool AttachmentsMatch(
+            IReadOnlyList<ChatAttachment>? first,
+            IReadOnlyList<ChatAttachment>? second)
+        {
+            if ((first?.Count ?? 0) != (second?.Count ?? 0))
+                return false;
+            for (var index = 0; index < (first?.Count ?? 0); index++)
+            {
+                var left = first![index];
+                var right = second![index];
+                if (!string.Equals(left.Kind, right.Kind, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(left.Path, right.Path, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(left.Name, right.Name, StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsContextWindowError(string? error)
+        {
+            if (string.IsNullOrWhiteSpace(error))
+                return false;
+            string[] markers =
+            {
+                "exceed_context_size", "context size exceeded", "context length exceeded",
+                "prompt is too long", "prompt too long", "too many tokens",
+                "maximum context length", "exceeds the context window",
+                "exceeds the available context", "exceed the available context",
+                "input length exceeds", "number of tokens in the prompt", "n_prompt_tokens", "n_ctx",
+                "contexte du modèle est trop long", "fenêtre de contexte"
+            };
+            return markers.Any(marker => error.Contains(marker, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private bool TryStartAutomaticContextCompactionAfterError(string? error, bool cancelled, bool timedOut)
+        {
+            if (!IsContextWindowError(error) || cancelled || timedOut || _automaticContextCompactionAttempted ||
+                _lastGenerationGoalMode || _comparisonGenerationStage > 0 || _toolComparisonGenerationStage > 0 ||
+                _currentConversation.LastOrDefault() is not Message lastUserMessage ||
+                !string.Equals(lastUserMessage.Role, "user", StringComparison.OrdinalIgnoreCase) ||
+                !HasUncompactedHistoryToCompact(_currentConversation.Count, recentMessagesToKeep: 2))
+                return false;
+
+            _automaticContextCompactionAttempted = true;
+            _resumeAfterContextCompaction = true;
+            _contextCompactionRetryMessage = lastUserMessage;
+            _inputPanel.SetDraftMessage(
+                lastUserMessage.Content ?? "",
+                (lastUserMessage.Attachments ?? new List<ChatAttachment>()).ToList());
+            _generationWatchdog?.Dispose();
+            _generationWatchdog = null;
+            _streamRenderTimer.Stop();
+            _isStreamingResponse = false;
+            _isCancellingGeneration = false;
+            _generationTimedOut = false;
+            _inputPanel.SetCancelling(false);
+            _chatPanel.RenderMessages(_currentConversation);
+            UpdateComparisonControls();
+            _statusBar.SetStatus("Limite de contexte atteinte; compaction puis nouvel essai…", StatusType.Info);
+
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(150).ConfigureAwait(false);
+                if (IsDisposed || Disposing || !IsHandleCreated)
+                    return;
+                BeginInvoke(new Action(() => StartContextCompaction(automatic: true)));
+            });
+            return true;
+        }
+
+        private void StartContextCompaction(bool automatic = false)
         {
             if (!_isPythonReady)
             {
@@ -3327,7 +3466,7 @@ namespace LocalAIApp
                 return;
             }
 
-            const int recentMessagesToKeep = 6;
+            var recentMessagesToKeep = automatic ? 2 : 6;
             var targetThroughIndex = Math.Max(0, _currentConversation.Count - recentMessagesToKeep);
             var alreadyCompactedThrough = Math.Clamp(_currentConversationSummaryThroughMessageIndex, 0, targetThroughIndex);
             var sourceMessages = _currentConversation
@@ -3398,6 +3537,8 @@ namespace LocalAIApp
                 return;
 
             var cancellationRequested = _isCancellingGeneration || message.Cancelled;
+            var resumeAfterCompaction = _resumeAfterContextCompaction;
+            _resumeAfterContextCompaction = false;
 
             _generationWatchdog?.Dispose();
             _generationWatchdog = null;
@@ -3417,10 +3558,21 @@ namespace LocalAIApp
                 _currentConversationSummaryThroughMessageIndex = _contextCompactionTargetThroughIndex;
                 ClearCurrentConversationContextUsage();
                 SaveConversation();
-                _statusBar.SetStatus("Contexte compacté avec " + _selectedModelName, StatusType.Success);
-                _chatPanel.AddSystemMessage(
-                    "Le modèle a compacté l'ancien contexte. Les messages restent visibles; le résumé généré sera utilisé avec les échanges récents dans les prochaines requêtes.",
-                    MessageType.Success);
+                if (resumeAfterCompaction)
+                {
+                    _statusBar.SetStatus("Contexte compacté automatiquement; reprise de l’envoi…", StatusType.Info);
+                    _chatPanel.AddSystemMessage(
+                        "Le contexte approchait de sa limite. Les anciens échanges ont été résumés automatiquement et la demande est relancée.",
+                        MessageType.Info);
+                    BeginInvoke(new Action(() => OnSendMessage(this, EventArgs.Empty)));
+                }
+                else
+                {
+                    _statusBar.SetStatus("Contexte compacté avec " + _selectedModelName, StatusType.Success);
+                    _chatPanel.AddSystemMessage(
+                        "Le modèle a compacté l'ancien contexte. Les messages restent visibles; le résumé généré sera utilisé avec les échanges récents dans les prochaines requêtes.",
+                        MessageType.Success);
+                }
             }
             else
             {
@@ -3428,10 +3580,18 @@ namespace LocalAIApp
                 var details = string.IsNullOrWhiteSpace(message.Content) ? "Le modèle n'a pas produit de résumé." : message.Content;
                 _statusBar.SetStatus(cancelled ? "Compaction du contexte annulée" : "Échec de la compaction du contexte",
                     cancelled ? StatusType.Warning : StatusType.Error);
+                if (_contextCompactionRetryMessage is Message retryMessage && _currentConversation.Remove(retryMessage))
+                {
+                    _chatPanel.RenderMessages(_currentConversation);
+                    SaveConversation();
+                }
+                _contextCompactionRetryMessage = null;
+                _automaticContextCompactionAttempted = false;
                 _chatPanel.AddSystemMessage(cancelled ? "Compaction du contexte annulée." : details, cancelled ? MessageType.Info : MessageType.Error);
             }
 
-            ApplyPendingUpdateWhenIdle();
+            if (!succeeded || !resumeAfterCompaction)
+                ApplyPendingUpdateWhenIdle();
         }
 
         private string? PromptForText(string title, string prompt, string initialValue)
@@ -3511,6 +3671,7 @@ namespace LocalAIApp
                         ClearCurrentConversationContextUsage();
                     _inputPanel.SetGoalModeEnabled(!_appSettings.UltraLiteMode);
                     _inputPanel.SetShowGenerationSpeed(_appSettings.ShowGenerationSpeed);
+                    UpdateChatSpeechCapability();
                     ApplyVoiceConversationMode();
                     SaveAppSettings();
                     if (themeChanged)

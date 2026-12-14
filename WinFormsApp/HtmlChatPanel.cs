@@ -532,7 +532,7 @@ public sealed class ChatPanel : DoubleBufferedPanel
                 case "readAloud":
                 {
                     var conversationIndex = (int?)request["conversationIndex"];
-                    if (_speechSupported && conversationIndex is >= 0 &&
+                    if ((_speechSupported || _voiceConversationMode) && conversationIndex is >= 0 &&
                         !_speechPendingMessageIndices.Contains(conversationIndex.Value))
                     {
                         _speechPendingMessageIndices.Add(conversationIndex.Value);
