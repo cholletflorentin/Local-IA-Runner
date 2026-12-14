@@ -12,6 +12,7 @@ import os
 import hashlib
 import base64
 import html
+import ctypes
 import http.client
 import socket
 import ipaddress
@@ -279,7 +280,7 @@ class YahooSearchResultsParser(HTMLParser):
 
 
 class LlamaCppBackend:
-    def __init__(self, emit_ready=True, device=None):
+    def __init__(self, emit_ready=True, device=None, force_cpu=None):
         # Platform detection
         self.is_windows = platform.system().lower() == "windows"
         self.is_linux = platform.system().lower() == "linux"
@@ -289,7 +290,17 @@ class LlamaCppBackend:
         self.llama_dir = Path.home() / "llama-bin"
         self.llama_server_path = None
         self.model_path = None
-        self.device = str(device) if device else ("cuda" if self._check_cuda() else "cpu")
+        environment_force_cpu = os.environ.get("LOCALAI_LLAMA_FORCE_CPU", "").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        self._force_cpu = environment_force_cpu if force_cpu is None else bool(force_cpu)
+        if device is not None:
+            self.device = str(device)
+            if force_cpu is None and self.device == "cpu":
+                self._force_cpu = True
+        else:
+            self.device = "cpu" if self._force_cpu else self._detect_accelerator()
+        self._gpu_runtime_failed = False
         self.runtime_dir = self.llama_dir / self.device
         self.cache_file = self.llama_dir / f"server_path_{self.device}.txt"
         self.bundled_cpu_llama_dir = Path(__file__).resolve().parent.parent / "llama-bin"
@@ -297,7 +308,7 @@ class LlamaCppBackend:
         self._send_lock = threading.Lock()
         self._generation_lock = threading.Lock()
         self._server_state_lock = threading.RLock()
-        self._server_start_lock = threading.Lock()
+        self._server_start_lock = threading.RLock()
         self._server_process = None
         self._server_port = None
         self._server_ready = False
@@ -314,6 +325,11 @@ class LlamaCppBackend:
         self._subagent_forum_clear_decision = None
         self._subagent_forum_clear_status = None
         self._cancel_requested = threading.Event()
+        self._gpu_runtime_confirmation_condition = threading.Condition()
+        self._pending_gpu_runtime_request_id = None
+        self._gpu_runtime_confirmation_decision = None
+        self._last_gpu_runtime_download_error = ""
+        self._last_model_load_error = ""
         self._active_omni_backends_lock = threading.Lock()
         self._active_omni_backends = set()
         self._subagent_jobs_lock = threading.RLock()
@@ -365,12 +381,242 @@ class LlamaCppBackend:
                 pass
         return False
 
+    def _check_vulkan(self):
+        """Check whether a Vulkan loader and at least one driver are installed."""
+        if self.is_windows:
+            try:
+                ctypes.WinDLL("vulkan-1.dll")
+            except (AttributeError, OSError):
+                return False
+
+            icd_paths = []
+            for variable in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES"):
+                for environment_path in os.environ.get(variable, "").split(os.pathsep):
+                    if environment_path.strip():
+                        icd_paths.append(environment_path.strip().strip('"'))
+            try:
+                import winreg
+
+                registry_paths = (
+                    r"SOFTWARE\Khronos\Vulkan\Drivers",
+                    r"SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers",
+                )
+                for registry_path in registry_paths:
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, registry_path) as key:
+                            for index in range(winreg.QueryInfoKey(key)[1]):
+                                name, value, _ = winreg.EnumValue(key, index)
+                                if value == 0 and not re.search(
+                                        r"swiftshader|lavapipe|lvp_icd", name, re.IGNORECASE):
+                                    icd_paths.append(name.strip().strip('"'))
+                    except OSError:
+                        continue
+            except ImportError:
+                pass
+            return any(
+                Path(path).is_file()
+                and not re.search(r"swiftshader|lavapipe|lvp_icd", path, re.IGNORECASE)
+                for path in icd_paths
+            )
+
+        if not self.is_linux:
+            return False
+        try:
+            ctypes.CDLL("libvulkan.so.1")
+        except OSError:
+            return False
+
+        vulkaninfo = shutil.which("vulkaninfo")
+        if vulkaninfo:
+            try:
+                result = subprocess.run(
+                    [vulkaninfo, "--summary"], capture_output=True, text=True, timeout=8
+                )
+                output = (result.stdout or "") + "\n" + (result.stderr or "")
+                software_device = re.search(
+                    r"deviceName\s*=\s*(?:llvmpipe|lavapipe|swiftshader)|"
+                    r"deviceType\s*=\s*PHYSICAL_DEVICE_TYPE_CPU",
+                    output,
+                    re.IGNORECASE
+                )
+                if (result.returncode == 0 and not software_device
+                        and re.search(r"deviceName\s*=|GPU\s*id", output, re.IGNORECASE)):
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        icd_directories = (
+            Path("/usr/share/vulkan/icd.d"),
+            Path("/etc/vulkan/icd.d"),
+            Path.home() / ".local/share/vulkan/icd.d",
+        )
+        for directory in icd_directories:
+            if not directory.is_dir():
+                continue
+            for icd_file in directory.glob("*.json"):
+                try:
+                    metadata = icd_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    metadata = ""
+                if not re.search(
+                        r"swiftshader|lavapipe|lvp_icd", icd_file.name + " " + metadata,
+                        re.IGNORECASE):
+                    return True
+        return False
+
+    def _detect_accelerator(self):
+        if self._check_cuda():
+            return "cuda"
+        if self._check_vulkan():
+            return "vulkan"
+        return "cpu"
+
+    def _preferred_device(self):
+        if self._force_cpu or self._gpu_runtime_failed:
+            return "cpu"
+        return self._detect_accelerator()
+
+    def _set_runtime_device(self, device):
+        device = str(device or "cpu").strip().lower()
+        if device == self.device:
+            return False
+        self._stop_server()
+        self.device = device
+        self.runtime_dir = self.llama_dir / device
+        self.cache_file = self.llama_dir / f"server_path_{device}.txt"
+        self.llama_server_path = None
+        return True
+
+    def _apply_compute_preference(self):
+        self._set_runtime_device(self._preferred_device())
+
+    def set_compute_preference(self, force_cpu):
+        force_cpu = bool(force_cpu)
+        if force_cpu != self._force_cpu:
+            self._force_cpu = force_cpu
+            self._gpu_runtime_failed = False
+        self.send({
+            "type": "debug",
+            "content": "Le prochain chargement llama.cpp utilisera le CPU forcé."
+            if self._force_cpu else "Le prochain chargement llama.cpp détectera CUDA ou Vulkan automatiquement."
+        })
+
+    def _switch_to_cpu_after_gpu_failure(self, reason):
+        failed_device = self.device
+        if failed_device not in ("cuda", "vulkan"):
+            return False
+        self._gpu_runtime_failed = True
+        self._set_runtime_device("cpu")
+        details = str(reason or "échec du moteur GPU").strip().replace("\r", " ").replace("\n", " ")
+        if len(details) > 240:
+            details = details[:237] + "..."
+        backend_name = "CUDA" if failed_device == "cuda" else "Vulkan"
+        self.send({
+            "type": "model_loading",
+            "content": f"{backend_name} a échoué; nouvel essai avec llama.cpp CPU inclus. {details}"
+        })
+        return True
+
+    @staticmethod
+    def _is_context_window_error(error):
+        lowered_error = str(error or "").lower()
+        return any(marker in lowered_error for marker in (
+            "exceed_context_size", "context size exceeded", "context length exceeded",
+            "prompt is too long", "prompt too long", "too many tokens",
+            "maximum context length", "exceeds the context window",
+            "exceeds the available context", "exceed the available context",
+            "input length exceeds", "number of tokens in the prompt", "n_prompt_tokens", "n_ctx"
+        ))
+
+    def _retry_loaded_model_on_cpu(self, config, reason):
+        if not config or len(config) < 6 or self.device not in ("cuda", "vulkan"):
+            return False
+        if not self._switch_to_cpu_after_gpu_failure(reason):
+            return False
+        return self.load_model(
+            config[0], ngl=config[2], threads=config[3], context_size=config[4],
+            use_mmap=config[5], notify_ui=True, _allow_cpu_fallback=False
+        )
+
+    def request_gpu_runtime_confirmation(self, request_id, approved):
+        if not request_id:
+            return
+        with self._gpu_runtime_confirmation_condition:
+            if request_id == self._pending_gpu_runtime_request_id:
+                self._gpu_runtime_confirmation_decision = bool(approved)
+                self._gpu_runtime_confirmation_condition.notify_all()
+                return
+
+        # Sub-agents and the optional parallel vision backend share the main
+        # process's UI channel, so route their consent response to its owner.
+        with self._subagent_jobs_lock:
+            child_backends = list(self._active_subagent_backends.values())
+        with self._active_omni_backends_lock:
+            child_backends.extend(self._active_omni_backends)
+        for child_backend in child_backends:
+            with child_backend._gpu_runtime_confirmation_condition:
+                if request_id != child_backend._pending_gpu_runtime_request_id:
+                    continue
+                child_backend._gpu_runtime_confirmation_decision = bool(approved)
+                child_backend._gpu_runtime_confirmation_condition.notify_all()
+                return
+
+    def _ask_before_gpu_runtime_download(self, assets):
+        if self.device not in ("cuda", "vulkan"):
+            return True
+        request_id = uuid.uuid4().hex
+        total_size = sum(max(0, int(asset.get("size", 0) or 0)) for asset in assets)
+        required_space = max(512 * 1024 * 1024, total_size * 2)
+        if total_size > 0:
+            space_probe = self.llama_dir if self.llama_dir.exists() else Path.home()
+            try:
+                free_space = shutil.disk_usage(space_probe).free
+            except OSError:
+                free_space = None
+            if free_space is not None and free_space < required_space:
+                self._last_gpu_runtime_download_error = (
+                    f"Espace libre insuffisant : {free_space // (1024 * 1024)} Mio disponibles, "
+                    f"environ {required_space // (1024 * 1024)} Mio nécessaires."
+                )
+                self.send({
+                    "type": "model_loading",
+                    "content": "Espace disque insuffisant pour le moteur GPU; le moteur CPU inclus sera utilisé."
+                })
+                return False
+        with self._gpu_runtime_confirmation_condition:
+            self._pending_gpu_runtime_request_id = request_id
+            self._gpu_runtime_confirmation_decision = None
+        self.send({
+            "type": "gpu_runtime_install_confirmation_required",
+            "request_id": request_id,
+            "device": self.device,
+            "install_directory": str(self.runtime_dir),
+            "size_bytes": total_size,
+            "required_free_space_bytes": required_space,
+            "asset_names": [asset.get("name", "") for asset in assets]
+        })
+        with self._gpu_runtime_confirmation_condition:
+            answered = self._gpu_runtime_confirmation_condition.wait_for(
+                lambda: self._gpu_runtime_confirmation_decision is not None
+                or self._cancel_requested.is_set(),
+                timeout=300
+            )
+            approved = answered and self._gpu_runtime_confirmation_decision is True
+            self._pending_gpu_runtime_request_id = None
+            self._gpu_runtime_confirmation_decision = None
+        return approved and not self._cancel_requested.is_set()
+
     def send(self, msg):
         """Send JSON message to stdout"""
         # A child backend shares the controller's stdout. Route its progress to
         # the separate activity panel instead of changing controller/chat UI.
         if self._is_subagent_backend:
             message_type = msg.get("type")
+            if message_type == "gpu_runtime_install_confirmation_required":
+                owner = getattr(self, "_subagent_owner", None)
+                if owner is not None:
+                    owner.send(msg)
+                return
             if message_type == "subagent_activity":
                 activity_message = msg
             else:
@@ -442,6 +688,8 @@ class LlamaCppBackend:
 
     def cancel_generation(self):
         self._cancel_requested.set()
+        with self._gpu_runtime_confirmation_condition:
+            self._gpu_runtime_confirmation_condition.notify_all()
         with self._subagent_jobs_lock:
             child_backends = list(self._active_subagent_backends.values())
         for child_backend in child_backends:
@@ -550,8 +798,14 @@ class LlamaCppBackend:
 
     def ensure_llama_server(self):
         """Ensure the persistent llama-server binary is available."""
+        self._apply_compute_preference()
+        runtime_is_complete = (
+            self.device not in ("cuda", "vulkan")
+            or (self.runtime_dir / ".localai-runtime-installed").is_file()
+        )
         # Check cached path
-        if self.llama_server_path and Path(self.llama_server_path).exists():
+        if (runtime_is_complete and self.llama_server_path
+                and Path(self.llama_server_path).exists()):
             return self.llama_server_path
 
         # Prefer the current packaged CPU runtime over an older user-cache copy.
@@ -565,16 +819,16 @@ class LlamaCppBackend:
         if self.cache_file.exists():
             try:
                 cached = self.cache_file.read_text().strip()
-                if cached and Path(cached).exists():
+                if cached and Path(cached).exists() and runtime_is_complete:
                     self.llama_server_path = cached
                     return cached
             except:
                 pass
 
-        # Keep CPU and CUDA runtimes separate so an installed CPU fallback
-        # never masks a machine-specific CUDA build (or vice versa).
+        # Keep CPU and accelerator runtimes separate so a CPU fallback never
+        # masks a machine-specific Vulkan or CUDA build.
         server_path = self._find_server_in_dir(self.runtime_dir)
-        if server_path:
+        if server_path and runtime_is_complete:
             self._save_server_cache(server_path)
             return server_path
 
@@ -588,16 +842,17 @@ class LlamaCppBackend:
 
         # Download and install
         self.send({"type": "model_loading", "content": "Downloading llama.cpp..."})
-        if self._download_and_install_llama(suppress_errors=self.device == "cuda"):
+        if self._download_and_install_llama(suppress_errors=self.device in ("cuda", "vulkan")):
             return self.llama_server_path
 
-        if self.device == "cuda" and bundled_cpu_server:
-            self.llama_server_path = bundled_cpu_server
-            self.send({
-                "type": "model_loading",
-                "content": "Moteur CUDA indisponible; utilisation du moteur CPU inclus."
-            })
-            return bundled_cpu_server
+        if self.device in ("cuda", "vulkan"):
+            reason = self._last_gpu_runtime_download_error or "Téléchargement du moteur GPU refusé ou indisponible."
+            if self._switch_to_cpu_after_gpu_failure(reason):
+                if bundled_cpu_server:
+                    self.llama_server_path = bundled_cpu_server
+                    self.send({"type": "model_loading", "content": "Moteur CPU inclus sélectionné."})
+                    return bundled_cpu_server
+                return self.ensure_llama_server()
         return None
 
     def _find_server_in_dir(self, directory):
@@ -606,7 +861,7 @@ class LlamaCppBackend:
         for exe in directory.rglob(self.binary_name):
             if directory == self.llama_dir:
                 relative_parts = exe.relative_to(directory).parts
-                if relative_parts and relative_parts[0].casefold() in {"cpu", "cuda"}:
+                if relative_parts and relative_parts[0].casefold() in {"cpu", "cuda", "vulkan"}:
                     continue
             if self.is_linux:
                 try:
@@ -615,6 +870,40 @@ class LlamaCppBackend:
                     pass
             return str(exe)
         return None
+
+    def _prepare_gpu_runtime_libraries(self, server_path):
+        if not self.is_windows:
+            return
+        server_directory = Path(server_path).parent
+        for library in sorted(self.runtime_dir.rglob("*.dll"), key=lambda path: len(path.parts)):
+            if library.parent == server_directory:
+                continue
+            destination = server_directory / library.name
+            if not destination.exists():
+                shutil.copy2(library, destination)
+
+        # The installer bundles the MSVC runtime beside the CPU server. Keep
+        # those same redistributable DLLs beside the separately downloaded GPU
+        # executable as well.
+        runtime_patterns = ("msvcp*.dll", "vcruntime*.dll", "concrt*.dll")
+        for pattern in runtime_patterns:
+            for library in self.bundled_cpu_llama_dir.glob(pattern):
+                destination = server_directory / library.name
+                if not destination.exists():
+                    shutil.copy2(library, destination)
+
+    def _llama_server_environment(self, server_path):
+        if not self.is_linux or self.device not in ("cuda", "vulkan"):
+            return None
+        library_directories = {str(Path(server_path).parent)}
+        for library in self.runtime_dir.rglob("*.so*"):
+            library_directories.add(str(library.parent))
+        existing = os.environ.get("LD_LIBRARY_PATH", "")
+        if existing:
+            library_directories.update(path for path in existing.split(os.pathsep) if path)
+        environment = os.environ.copy()
+        environment["LD_LIBRARY_PATH"] = os.pathsep.join(sorted(library_directories))
+        return environment
 
     def _save_server_cache(self, path):
         try:
@@ -626,37 +915,83 @@ class LlamaCppBackend:
 
     def _get_asset_patterns(self):
         """Get the asset patterns for the current platform and device"""
-        use_cuda = self.device == "cuda"
-        
         if self.is_windows:
-            if use_cuda:
+            if self.device == "cuda":
                 return ["llama-b*-bin-win-cuda-*-x64.zip"]
-            else:
-                return ["llama-b*-bin-win-cpu-x64.zip"]
+            if self.device == "vulkan":
+                return ["llama-b*-bin-win-vulkan-x64.zip", "llama-b*-bin-win-vulkan-*-x64.zip"]
+            return ["llama-b*-bin-win-cpu-x64.zip"]
         elif self.is_linux:
-            # Linux patterns - uses .tar.gz, not .zip
-            if use_cuda:
-                # CUDA variants for Linux (Ubuntu)
+            if self.device == "cuda":
                 return [
                     "llama-b*-bin-ubuntu-cuda-*-x64.tar.gz",
                     "llama-b*-bin-linux-cuda-*-x64.tar.gz"
                 ]
-            else:
-                # CPU variants for Linux (Ubuntu)
+            if self.device == "vulkan":
                 return [
-                    "llama-b*-bin-ubuntu-x64.tar.gz",
-                    "llama-b*-bin-linux-cpu-x64.tar.gz",
-                    "llama-b*-bin-ubuntu-*-x64.tar.gz"
+                    "llama-b*-bin-ubuntu-vulkan-x64.tar.gz",
+                    "llama-b*-bin-linux-vulkan-x64.tar.gz"
                 ]
+            return [
+                "llama-b*-bin-ubuntu-x64.tar.gz",
+                "llama-b*-bin-linux-cpu-x64.tar.gz"
+            ]
+        # The upstream macOS builds use Metal rather than Vulkan/CUDA.
+        if self.device in ("cuda", "vulkan"):
+            return []
+        return ["llama-b*-bin-macos-*-arm64.tar.gz", "llama-b*-bin-macos-*-x64.tar.gz"]
+
+    @staticmethod
+    def _extract_runtime_archive(archive_path, destination):
+        archive_name = Path(archive_path).name.lower()
+        if archive_name.endswith(".tar.gz"):
+            import tarfile
+            with tarfile.open(archive_path, "r:gz") as archive:
+                archive.extractall(destination)
         else:
-            # macOS or other
-            if use_cuda:
-                return ["llama-b*-bin-macos-cuda-*-arm64.tar.gz"]
-            else:
-                return ["llama-b*-bin-macos-*-arm64.tar.gz", "llama-b*-bin-macos-*-x64.tar.gz"]
+            with zipfile.ZipFile(archive_path, "r") as archive:
+                archive.extractall(destination)
+
+    def _matching_gpu_assets(self, release, primary_asset):
+        """Return the server archive and the matching CUDA runtime archive."""
+        assets = [primary_asset]
+        if self.device != "cuda":
+            return assets
+        primary_name = primary_asset.get("name", "")
+        if self.is_windows:
+            cuda_version = re.search(r"-cuda-([^-]+)-x64\.zip$", primary_name, re.IGNORECASE)
+            if not cuda_version:
+                raise RuntimeError("Impossible de déterminer la version du runtime CUDA requis.")
+            runtime_name = f"cudart-llama-bin-win-cuda-{cuda_version.group(1)}-x64.zip"
+        elif self.is_linux:
+            cuda_build = re.search(
+                r"llama-(b\d+)-bin-(ubuntu|linux)-cuda-([^-]+)-x64\.tar\.gz$",
+                primary_name,
+                re.IGNORECASE
+            )
+            if not cuda_build:
+                raise RuntimeError("Impossible de déterminer la version du runtime CUDA requis.")
+            runtime_name = (
+                f"cudart-llama-{cuda_build.group(1)}-bin-{cuda_build.group(2)}-cuda-"
+                f"{cuda_build.group(3)}-x64.tar.gz"
+            )
+        else:
+            return assets
+        runtime_asset = next(
+            (asset for asset in release.get("assets", [])
+             if asset.get("name", "").casefold() == runtime_name.casefold()),
+            None
+        )
+        if runtime_asset is None:
+            raise RuntimeError(f"Le paquet runtime CUDA requis est absent : {runtime_name}.")
+        # Extract the dependency first; a partial install then cannot be
+        # mistaken for a complete runtime on the next launch.
+        return [runtime_asset, primary_asset]
 
     def _download_and_install_llama(self, suppress_errors=False):
         """Download and install llama.cpp from GitHub releases"""
+        archive_paths = []
+        self._last_gpu_runtime_download_error = ""
         try:
             self.send({"type": "model_loading", "content": "Fetching llama.cpp release..."})
 
@@ -693,32 +1028,45 @@ class LlamaCppBackend:
                             break
                 return False
 
-            # Download
-            self.send({"type": "model_loading", "content": f"Downloading {asset['name']} from {selected_release['tag_name']}..."})
-            # Determine archive extension
+            assets = self._matching_gpu_assets(selected_release, asset)
+            if self.device in ("cuda", "vulkan") and not self._ask_before_gpu_runtime_download(assets):
+                self._last_gpu_runtime_download_error = (
+                    self._last_gpu_runtime_download_error
+                    or "L’installation du moteur GPU n’a pas été autorisée."
+                )
+                self.send({
+                    "type": "model_loading",
+                    "content": (
+                        "Moteur GPU non installé; le moteur CPU inclus sera utilisé. "
+                        + self._last_gpu_runtime_download_error
+                    )
+                })
+                return False
+
             self.runtime_dir.mkdir(parents=True, exist_ok=True)
-            if asset["name"].endswith(".tar.gz"):
-                archive_path = self.runtime_dir / "llama.tar.gz"
-            else:
-                archive_path = self.runtime_dir / "llama.zip"
-
-            self._download_asset(asset["browser_download_url"], archive_path)
-
-            # Extract
-            self.send({"type": "model_loading", "content": "Extracting..."})
-            if asset["name"].endswith(".tar.gz"):
-                import tarfile
-                with tarfile.open(archive_path, 'r:gz') as tar_ref:
-                    tar_ref.extractall(self.runtime_dir)
-            else:
-                with zipfile.ZipFile(archive_path, 'r') as zip_ref:
-                    zip_ref.extractall(self.runtime_dir)
-
-            archive_path.unlink(missing_ok=True)
+            for index, runtime_asset in enumerate(assets, start=1):
+                self.send({
+                    "type": "model_loading",
+                    "content": f"Téléchargement {index}/{len(assets)} : {runtime_asset['name']} ({selected_release['tag_name']})…"
+                })
+                archive_suffix = ".tar.gz" if runtime_asset["name"].endswith(".tar.gz") else ".zip"
+                archive_path = self.runtime_dir / f"runtime-{index}{archive_suffix}"
+                archive_paths.append(archive_path)
+                self._download_asset(runtime_asset["browser_download_url"], archive_path)
+                self.send({"type": "model_loading", "content": f"Installation de {runtime_asset['name']}…"})
+                self._extract_runtime_archive(archive_path, self.runtime_dir)
+                archive_path.unlink(missing_ok=True)
+                archive_paths.remove(archive_path)
 
             # Find llama-server binary
             server_path = self._find_server_in_dir(self.runtime_dir)
             if server_path:
+                self._prepare_gpu_runtime_libraries(server_path)
+                if self.device in ("cuda", "vulkan"):
+                    (self.runtime_dir / ".localai-runtime-installed").write_text(
+                        selected_release.get("tag_name", "unknown"),
+                        encoding="utf-8"
+                    )
                 self._save_server_cache(server_path)
                 self.send({"type": "model_loading", "content": f"llama.cpp ready: {Path(server_path).name}"})
                 return server_path
@@ -727,12 +1075,14 @@ class LlamaCppBackend:
             return False
 
         except Exception as e:
+            self._last_gpu_runtime_download_error = str(e)
             if not self._cancel_requested.is_set() and not suppress_errors:
                 self.send({"type": "error", "content": f"Download error: {str(e)}"})
-            try:
-                archive_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            for archive_path in archive_paths:
+                try:
+                    archive_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
             return False
 
     @staticmethod
@@ -2185,8 +2535,9 @@ class LlamaCppBackend:
         return str(model_file.resolve()), None
 
     def load_model(self, model_path, ngl=99, threads=None, context_size=4096,
-                   use_mmap=False, notify_ui=True):
+                   use_mmap=False, notify_ui=True, _allow_cpu_fallback=True):
         """Start or reuse a server with the requested model already loaded."""
+        self._apply_compute_preference()
         model_file = Path(model_path)
         if not model_file.is_file():
             if notify_ui:
@@ -2265,6 +2616,7 @@ class LlamaCppBackend:
                     "--video-ffmpeg-dir", video_ffmpeg_directory,
                     "--video-fps", "1"
                 ])
+            server_environment = self._llama_server_environment(server_path)
 
             loading_message = f"Chargement du modèle en mémoire: {model_file.name}"
             if mmproj_path:
@@ -2288,7 +2640,8 @@ class LlamaCppBackend:
                         stdin=subprocess.DEVNULL,
                         stdout=server_log,
                         stderr=subprocess.STDOUT,
-                        creationflags=creation_flags
+                        creationflags=creation_flags,
+                        env=server_environment
                     )
 
                 with self._server_state_lock:
@@ -2327,12 +2680,24 @@ class LlamaCppBackend:
                 raise TimeoutError("Délai dépassé pendant le chargement du modèle.")
             except Exception as e:
                 self._stop_server(expected_process=process if "process" in locals() else None)
+                self._last_model_load_error = str(e)
                 if not self._cancel_requested.is_set():
                     error_message = f"Impossible de charger le modèle: {e}"
                     server_details = self._server_log_tail(log_path)
                     if server_details:
                         error_message += f"\n\nDernières lignes du journal llama.cpp :\n{server_details}"
                     error_message += f"\n\nJournal llama.cpp : {log_path}"
+                    if (_allow_cpu_fallback and self.device in ("cuda", "vulkan")
+                            and self._switch_to_cpu_after_gpu_failure(error_message)):
+                        return self.load_model(
+                            resolved_model_path,
+                            ngl=gpu_layers,
+                            threads=thread_count,
+                            context_size=context_size,
+                            use_mmap=use_mmap,
+                            notify_ui=notify_ui,
+                            _allow_cpu_fallback=False
+                        )
                     if notify_ui:
                         self.send({"type": "error", "content": error_message})
                 return False
@@ -2716,11 +3081,16 @@ class LlamaCppBackend:
         finally:
             restore_chat_model()
 
-    def _stream_conversation_title(self, conversation_id, messages, title_prompt=None):
+    def _stream_conversation_title(self, conversation_id, messages, title_prompt=None,
+                                   _allow_cpu_fallback=True):
         """Stream a short title in a separate request before the assistant reply."""
         connection = None
         title_parts = []
         cancelled = False
+        gpu_retry_error = None
+        gpu_device = self.device
+        with self._server_state_lock:
+            fallback_config = self._server_config
         self.send({
             "type": "conversation_title_start",
             "conversation_id": conversation_id
@@ -2834,11 +3204,32 @@ class LlamaCppBackend:
         except Exception as e:
             if self._cancel_requested.is_set():
                 cancelled = True
+            elif (_allow_cpu_fallback and self.device in ("cuda", "vulkan")
+                  and not self._is_context_window_error(e)):
+                gpu_retry_error = str(e)
             else:
                 self.send({"type": "debug", "content": f"Échec de la génération du titre: {e}"})
         finally:
             if connection is not None:
                 self._clear_request_connection(connection)
+
+        if gpu_retry_error and not cancelled and not self._cancel_requested.is_set():
+            if self._retry_loaded_model_on_cpu(fallback_config, gpu_retry_error):
+                self.send({
+                    "type": "conversation_title_start",
+                    "conversation_id": conversation_id
+                })
+                return self._stream_conversation_title(
+                    conversation_id, messages, title_prompt, _allow_cpu_fallback=False
+                )
+            title_parts.clear()
+            self.send({
+                "type": "debug",
+                "content": (
+                    f"Échec du nommage avec {gpu_device.upper()} puis avec le moteur CPU : "
+                    f"{gpu_retry_error}"
+                )
+            })
 
         title = " ".join("".join(title_parts).replace("\r", " ").replace("\n", " ").split())
         title = title.strip(" \t\"'`#*:;,.!?")
@@ -3403,8 +3794,11 @@ class LlamaCppBackend:
         except Exception:
             pass
 
-    def _post_server_json(self, endpoint, payload):
+    def _post_server_json(self, endpoint, payload, _allow_cpu_fallback=True):
         connection = self._new_request_connection()
+        gpu_device = self.device
+        with self._server_state_lock:
+            fallback_config = self._server_config
         try:
             connection.request(
                 "POST",
@@ -3417,8 +3811,20 @@ class LlamaCppBackend:
             if response.status != 200:
                 raise RuntimeError(response_text or f"llama-server HTTP {response.status}")
             return json.loads(response_text)
+        except Exception as exception:
+            if (endpoint == "/v1/chat/completions" and _allow_cpu_fallback
+                    and gpu_device in ("cuda", "vulkan")
+                    and not self._is_context_window_error(exception)):
+                self._clear_request_connection(connection)
+                connection = None
+                if self._retry_loaded_model_on_cpu(fallback_config, exception):
+                    return self._post_server_json(
+                        endpoint, payload, _allow_cpu_fallback=False
+                    )
+            raise
         finally:
-            self._clear_request_connection(connection)
+            if connection is not None:
+                self._clear_request_connection(connection)
 
     def _count_prompt_tokens(self, messages):
         """Count the formatted chat prompt without running model inference."""
@@ -3646,9 +4052,12 @@ class LlamaCppBackend:
                 return content
         return self._thinking_markup(reasoning) + content
 
-    def _generate_sync(self, prompt, history, attachments=None):
+    def _generate_sync(self, prompt, history, attachments=None, _allow_cpu_fallback=True):
         """Synchronous fallback through the same already-loaded server."""
         connection = None
+        gpu_device = self.device
+        with self._server_state_lock:
+            fallback_config = self._server_config
         try:
             messages = self._build_messages(history, prompt, attachments)
             connection = self._new_request_connection()
@@ -3667,6 +4076,17 @@ class LlamaCppBackend:
             message = choices[0].get("message", {}) if choices else {}
             content = self._model_message_content(message)
             self.send({"type": "response", "content": content})
+        except Exception as exception:
+            if (_allow_cpu_fallback and self.device in ("cuda", "vulkan")
+                    and not self._is_context_window_error(exception)):
+                if self._retry_loaded_model_on_cpu(fallback_config, exception):
+                    return self._generate_sync(
+                        prompt, history, attachments, _allow_cpu_fallback=False
+                    )
+                raise RuntimeError(
+                    f"Échec de génération avec {gpu_device.upper()} puis avec le moteur CPU : {exception}"
+                ) from exception
+            raise
         finally:
             if connection is not None:
                 self._clear_request_connection(connection)
@@ -4587,8 +5007,10 @@ class LlamaCppBackend:
                 return "tool", stripped
         return "text", ""
 
-    def _request_tool_completion(self, messages):
+    def _request_tool_completion(self, messages, _allow_cpu_fallback=True):
         connection = None
+        with self._server_state_lock:
+            fallback_config = self._server_config
         try:
             connection = self._new_request_connection()
             connection.request(
@@ -4605,12 +5027,19 @@ class LlamaCppBackend:
             choices = payload.get("choices", [])
             message = choices[0].get("message", {}) if choices else {}
             return self._model_message_content(message, preserve_tool_call=True)
+        except Exception as exception:
+            if (_allow_cpu_fallback and self.device in ("cuda", "vulkan")
+                    and not self._is_context_window_error(exception)
+                    and self._retry_loaded_model_on_cpu(fallback_config, exception)):
+                return self._request_tool_completion(messages, _allow_cpu_fallback=False)
+            raise
         finally:
             if connection is not None:
                 self._clear_request_connection(connection)
 
     def _stream_tool_completion(self, messages, suppress_output=False,
-                                activity_id=None, activity_model=None):
+                                activity_id=None, activity_model=None,
+                                _allow_cpu_fallback=True):
         connection = None
         visible_parts = []
         output_buffer = ""
@@ -4624,6 +5053,10 @@ class LlamaCppBackend:
         stream_started = False
         cancelled = False
         error = None
+        gpu_retry_error = None
+        gpu_device = self.device
+        with self._server_state_lock:
+            fallback_config = self._server_config
 
         def send_subagent_activity(kind, content=""):
             if not activity_id:
@@ -4857,11 +5290,33 @@ class LlamaCppBackend:
         except Exception as exception:
             if self._cancel_requested.is_set():
                 cancelled = True
+            elif (_allow_cpu_fallback and self.device in ("cuda", "vulkan")
+                  and not self._is_context_window_error(exception)):
+                gpu_retry_error = str(exception)
             else:
                 error = str(exception)
         finally:
             if connection is not None:
                 self._clear_request_connection(connection)
+
+        if gpu_retry_error and not cancelled and not self._cancel_requested.is_set():
+            if activity_id:
+                send_subagent_activity("reset")
+            else:
+                self.send({"type": "thinking_clear"})
+                self.send({"type": "stream_restart"})
+            if self._retry_loaded_model_on_cpu(fallback_config, gpu_retry_error):
+                return self._stream_tool_completion(
+                    messages,
+                    suppress_output=suppress_output,
+                    activity_id=activity_id,
+                    activity_model=activity_model,
+                    _allow_cpu_fallback=False
+                )
+            return "", [], False, (
+                f"Échec de la génération avec {gpu_device.upper()} puis avec le moteur CPU. "
+                f"Erreur GPU : {gpu_retry_error}"
+            ), False
 
         if in_tool_call and (tool_close_seen or tool_style in ("function", "wrapped", "tag")):
             calls = self._parse_tool_calls(output_buffer)
@@ -5275,7 +5730,10 @@ class LlamaCppBackend:
                 )
 
             task_id = uuid.uuid4().hex
-            child_backend = LlamaCppBackend(emit_ready=False, device=self.device)
+            child_backend = LlamaCppBackend(
+                emit_ready=False, device=self.device, force_cpu=self._force_cpu
+            )
+            child_backend._gpu_runtime_failed = self._gpu_runtime_failed
             child_backend._is_subagent_backend = True
             child_backend._send_lock = self._send_lock
             child_backend.llama_server_path = self.llama_server_path
@@ -5912,7 +6370,10 @@ class LlamaCppBackend:
 
         keep_chat_loaded = bool(settings.get("keep_chat_model_loaded_for_omni", False))
         if keep_chat_loaded:
-            vision_backend = LlamaCppBackend(emit_ready=False, device=self.device)
+            vision_backend = LlamaCppBackend(
+                emit_ready=False, device=self.device, force_cpu=self._force_cpu
+            )
+            vision_backend._gpu_runtime_failed = self._gpu_runtime_failed
             vision_backend._send_lock = self._send_lock
             vision_backend.llama_server_path = self.llama_server_path
             vision_backend.max_generation_seconds = self.max_generation_seconds
@@ -6697,7 +7158,7 @@ class LlamaCppBackend:
         finally:
             self._generation_lock.release()
 
-    def _stream_generate(self, prompt, history, attachments=None):
+    def _stream_generate(self, prompt, history, attachments=None, _allow_cpu_fallback=True):
         """Stream SSE token chunks from the persistent llama-server process."""
         connection = None
         full_response = ""
@@ -6707,6 +7168,10 @@ class LlamaCppBackend:
         cancelled = False
         reasoning_markup_open = False
         reasoning_markup_start = -1
+        gpu_retry_error = None
+        gpu_device = self.device
+        with self._server_state_lock:
+            fallback_config = self._server_config
 
         try:
             if self._cancel_requested.is_set():
@@ -6797,25 +7262,34 @@ class LlamaCppBackend:
             else:
                 error_detail = str(e)
                 lowered_error = error_detail.lower()
-                context_error_markers = (
-                    "exceed_context_size", "context size exceeded", "context length exceeded",
-                    "prompt is too long", "prompt too long", "too many tokens",
-                    "maximum context length", "exceeds the context window",
-                    "exceeds the available context", "exceed the available context",
-                    "input length exceeds", "number of tokens in the prompt",
-                    "n_prompt_tokens", "n_ctx",
-                )
-                if any(marker in lowered_error for marker in context_error_markers):
+                if self._is_context_window_error(error_detail):
                     stream_error = (
                         "Le contexte du modèle est trop long pour sa fenêtre disponible. "
                         "Réduis l’historique ou les fichiers joints, ou augmente la taille du contexte. "
                         f"Détail du moteur : {error_detail}"
                     )
+                elif (_allow_cpu_fallback and self.device in ("cuda", "vulkan")
+                      and not self._is_context_window_error(error_detail)):
+                    gpu_retry_error = error_detail
                 else:
                     stream_error = f"Stream error: {error_detail}"
         finally:
             if connection is not None:
                 self._clear_request_connection(connection)
+
+        if gpu_retry_error and not cancelled and not self._cancel_requested.is_set():
+            self.send({"type": "thinking_clear"})
+            self.send({"type": "stream_restart"})
+            if self._retry_loaded_model_on_cpu(fallback_config, gpu_retry_error):
+                self._stream_generate(
+                    prompt, history, attachments, _allow_cpu_fallback=False
+                )
+                return
+            stream_error = (
+                f"Échec de la génération avec {gpu_device.upper()} puis avec le moteur CPU. "
+                f"Erreur GPU : {gpu_retry_error}"
+            )
+            full_response = ""
 
         if reasoning_markup_open:
             full_response += "</think>"
@@ -6851,7 +7325,15 @@ def main():
             req_type = request.get("type")
             backend.send({"type": "debug", "content": f"Received: {req_type}, model_path: {request.get('model_path', '')[:50]}"})
 
-            if req_type == "generate":
+            if req_type == "set_llama_compute_preference":
+                backend.set_compute_preference(request.get("force_cpu", False))
+
+            elif req_type == "gpu_runtime_install_confirmation_response":
+                backend.request_gpu_runtime_confirmation(
+                    request.get("request_id"), request.get("approved") is True
+                )
+
+            elif req_type == "generate":
                 model_path = request.get("model_path", "")
                 prompt = request.get("prompt", "")
                 history = request.get("history", [])

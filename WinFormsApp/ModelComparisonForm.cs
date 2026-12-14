@@ -267,6 +267,19 @@ namespace LocalAIApp
                 _pendingText[stage - 1].Append(token);
         }
 
+        public void ClearResponse(int stage)
+        {
+            if (stage is < 1 or > 2 || IsDisposed)
+                return;
+            lock (_streamLock)
+                _pendingText[stage - 1].Clear();
+            RunOnUi(() =>
+            {
+                var response = stage == 1 ? _responseA : _responseB;
+                response.Clear();
+            });
+        }
+
         public void FlushPendingTokens()
         {
             if (IsDisposed || Disposing)

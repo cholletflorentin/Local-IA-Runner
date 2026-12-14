@@ -107,6 +107,7 @@ namespace LocalAIApp
         private readonly StringBuilder _pendingStreamTokens = new();
         private System.Windows.Forms.Timer _streamRenderTimer;
         private DateTime _generationLastProgressTime;
+        private volatile bool _generationWatchdogPausedForDialog;
         private int GenerationTimeoutSeconds => Math.Clamp(_appSettings.GenerationTimeoutSeconds, 30, 7200);
         private bool _receivedFirstToken = false;
         private long _generationOutputTokenCount;
@@ -1698,6 +1699,8 @@ namespace LocalAIApp
                     process.StartInfo.ArgumentList.Add(scriptPath);
                     process.StartInfo.Environment["PYTHONIOENCODING"] = "utf-8";
                     process.StartInfo.Environment["PYTHONUTF8"] = "1";
+                    process.StartInfo.Environment["LOCALAI_LLAMA_FORCE_CPU"] =
+                        _appSettings.ForceCpuForLlamaCpp ? "1" : "0";
                     _pythonProcess = process;
 
                     process.OutputDataReceived += (s, e) =>
@@ -1859,6 +1862,7 @@ namespace LocalAIApp
                             _isPythonReady = true;
                             _statusBar.SetStatus("Pret - " + msg.Model, StatusType.Success);
                             _inputPanel.SetReady(true);
+                            SendLlamaComputePreference();
                             if (!string.IsNullOrWhiteSpace(_selectedModelPath))
                                 RequestModelCapabilities(_selectedModelPath);
                             break;
@@ -1915,6 +1919,63 @@ namespace LocalAIApp
                             AcknowledgeSubagentForumClear(
                                 msg.RequestId,
                                 decision == DialogResult.Yes);
+                            break;
+                        }
+                        case "gpu_runtime_install_confirmation_required":
+                        {
+                            var deviceLabel = string.Equals(msg.Device, "cuda", StringComparison.OrdinalIgnoreCase)
+                                ? "CUDA"
+                                : "Vulkan";
+                            var sizeBytes = Math.Max(0L, msg.SizeBytes.GetValueOrDefault());
+                            var sizeText = sizeBytes >= 1024L * 1024 * 1024
+                                ? $"{sizeBytes / (1024d * 1024 * 1024):0.##} Gio"
+                                : $"{sizeBytes / (1024d * 1024):0} Mio";
+                            var requiredBytes = Math.Max(sizeBytes, msg.RequiredFreeSpaceBytes.GetValueOrDefault());
+                            var requiredText = requiredBytes >= 1024L * 1024 * 1024
+                                ? $"{requiredBytes / (1024d * 1024 * 1024):0.##} Gio"
+                                : $"{requiredBytes / (1024d * 1024):0} Mio";
+                            var assetNames = msg.AssetNames?.Values<string>()
+                                .Where(name => !string.IsNullOrWhiteSpace(name))
+                                .ToArray() ?? Array.Empty<string>();
+                            var packageList = assetNames.Length == 0
+                                ? ""
+                                : "\n\nPaquets :\n• " + string.Join("\n• ", assetNames);
+                            var pauseWatchdog = _isGenerating;
+                            if (pauseWatchdog)
+                            {
+                                _generationWatchdogPausedForDialog = true;
+                                _generationWatchdog?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                                PauseGenerationSpeed();
+                            }
+                            DialogResult decision;
+                            try
+                            {
+                                decision = MessageBox.Show(
+                                    this,
+                                    $"Le backend a détecté un moteur {deviceLabel} compatible. Autoriser le téléchargement et l’installation locale des fichiers llama.cpp ({sizeText}) ? Environ {requiredText} d’espace libre sont nécessaires sur le disque." +
+                                    $"\n\nDossier : {msg.InstallDirectory}" +
+                                    packageList +
+                                    "\n\nAucun fichier ne sera installé dans Windows. En cas de refus, l’application utilisera llama.cpp CPU inclus.",
+                                    $"Installer le moteur llama.cpp {deviceLabel} ?",
+                                    MessageBoxButtons.YesNo,
+                                    MessageBoxIcon.Question,
+                                    MessageBoxDefaultButton.Button2);
+                            }
+                            finally
+                            {
+                                if (pauseWatchdog)
+                                {
+                                    _generationWatchdogPausedForDialog = false;
+                                    ResumeGenerationSpeed();
+                                    MarkGenerationProgress();
+                                }
+                            }
+                            QueuePythonBackendWrite(JsonConvert.SerializeObject(new
+                            {
+                                type = "gpu_runtime_install_confirmation_response",
+                                request_id = msg.RequestId,
+                                approved = decision == DialogResult.Yes
+                            }));
                             break;
                         }
                         case "tool_status":
@@ -1992,6 +2053,20 @@ namespace LocalAIApp
                             _receivedFirstToken = false;
                             if (_toolComparisonGenerationStage == 0)
                                 _chatPanel.StartStreamingMessage();
+                            _streamRenderTimer.Start();
+                            break;
+                        case "stream_restart":
+                            ClearPendingStreamingTokens();
+                            _receivedFirstToken = false;
+                            if (_toolComparisonGenerationStage > 0)
+                            {
+                                _modelComparisonForm?.ClearResponse(_toolComparisonGenerationStage);
+                            }
+                            else
+                            {
+                                _chatPanel.ResetStreamingMessage();
+                                _chatPanel.StartStreamingMessage();
+                            }
                             _streamRenderTimer.Start();
                             break;
                         case "stream_token":
@@ -3662,6 +3737,7 @@ namespace LocalAIApp
                 {
                     var themeChanged = _appSettings.DarkMode != settingsForm.Settings.DarkMode;
                     var contextSizeChanged = _appSettings.ContextSize != settingsForm.Settings.ContextSize;
+                    var llamaCpuModeChanged = _appSettings.ForceCpuForLlamaCpp != settingsForm.Settings.ForceCpuForLlamaCpp;
                     var searchModeChanged = !string.Equals(
                         _appSettings.DefaultTextModelPath,
                         settingsForm.Settings.DefaultTextModelPath,
@@ -3674,6 +3750,8 @@ namespace LocalAIApp
                     UpdateChatSpeechCapability();
                     ApplyVoiceConversationMode();
                     SaveAppSettings();
+                    if (llamaCpuModeChanged)
+                        SendLlamaComputePreference();
                     if (themeChanged)
                     {
                         ThemeColors.SetDarkMode(_appSettings.DarkMode);
@@ -3686,6 +3764,17 @@ namespace LocalAIApp
                         ScanModelsFolder();
                 }
             }
+        }
+
+        private void SendLlamaComputePreference()
+        {
+            if (!_isPythonReady)
+                return;
+            QueuePythonBackendWrite(JsonConvert.SerializeObject(new
+            {
+                type = "set_llama_compute_preference",
+                force_cpu = _appSettings.ForceCpuForLlamaCpp
+            }));
         }
 
         public bool PreFilterMessage(ref System.Windows.Forms.Message message)
@@ -4976,6 +5065,8 @@ namespace LocalAIApp
         {
             if (!_isGenerating)
                 return;
+            if (_generationWatchdogPausedForDialog)
+                return;
 
             var elapsed = DateTime.Now - _generationLastProgressTime;
             System.Diagnostics.Debug.WriteLine($"[Watchdog] Check: elapsed={elapsed.TotalSeconds:F1}s, isGenerating={_isGenerating}, receivedFirstToken={_receivedFirstToken}, pythonReady={_isPythonReady}, pythonExited={_pythonProcess?.HasExited}");
@@ -5091,6 +5182,7 @@ namespace LocalAIApp
         public int Ngl { get; set; } = 99; // GPU layers
         public int Threads { get; set; } = 0; // 0 = auto
         public bool UseMmapForModel { get; set; } = false;
+        public bool ForceCpuForLlamaCpp { get; set; } = false;
         public bool MemoryOptionsInitialized { get; set; } = false;
         public string ReasoningEffort { get; set; } = "default";
         public int GenerationTimeoutSeconds { get; set; } = 900;
@@ -5185,6 +5277,16 @@ namespace LocalAIApp
         public int? CompletionTokens { get; set; }
         [JsonProperty("context_size")]
         public int? ContextSize { get; set; }
+        [JsonProperty("device")]
+        public string Device { get; set; } = "";
+        [JsonProperty("install_directory")]
+        public string InstallDirectory { get; set; } = "";
+        [JsonProperty("size_bytes")]
+        public long? SizeBytes { get; set; }
+        [JsonProperty("required_free_space_bytes")]
+        public long? RequiredFreeSpaceBytes { get; set; }
+        [JsonProperty("asset_names")]
+        public JArray AssetNames { get; set; }
         public JArray Recipes { get; set; }
         public JArray Files { get; set; }
         public JArray Errors { get; set; }
@@ -7248,6 +7350,7 @@ namespace LocalAIApp
         private CheckBox _darkModeCheckBox = null!;
         private CheckBox _showGenerationSpeedCheckBox = null!;
         private CheckBox _ssdModelMemoryCheckBox = null!;
+        private CheckBox _llamaCpuOnlyCheckBox = null!;
         private CheckBox _imageDiskMemoryCheckBox = null!;
         private ModernNumericUpDown _imageMemoryLimitUpDown = null!;
         private ModernNumericUpDown _imageMinimumFreeDiskUpDown = null!;
@@ -7325,6 +7428,7 @@ namespace LocalAIApp
                 Ngl = currentSettings.Ngl,
                 Threads = currentSettings.Threads,
                 UseMmapForModel = currentSettings.UseMmapForModel,
+                ForceCpuForLlamaCpp = currentSettings.ForceCpuForLlamaCpp,
                 MemoryOptionsInitialized = currentSettings.MemoryOptionsInitialized,
                 ReasoningEffort = currentSettings.ReasoningEffort ?? "default",
                 GenerationTimeoutSeconds = Math.Clamp(currentSettings.GenerationTimeoutSeconds, 30, 7200),
@@ -7852,6 +7956,19 @@ namespace LocalAIApp
                 "Désactivé par défaut. Le moteur lit les poids GGUF depuis le fichier au lieu de les charger tous immédiatement en RAM. Windows peut paginer les données; cela peut ralentir le modèle. Appliqué au prochain chargement.",
                 _ssdModelMemoryCheckBox));
 
+            _llamaCpuOnlyCheckBox = new CheckBox
+            {
+                Text = "Forcer le CPU",
+                AutoSize = true,
+                ForeColor = ThemeColors.TextPrimary,
+                BackColor = ThemeColors.Surface,
+                FlatStyle = FlatStyle.Flat
+            };
+            content.Controls.Add(CreateSettingCard(
+                "Calcul llama.cpp sur CPU uniquement",
+                "Désactivé par défaut. En mode automatique, l’application détecte CUDA ou Vulkan et demande ton accord avant de télécharger leur moteur. Active cette option pour éviter toute détection ou installation GPU; le llama.cpp CPU inclus sera utilisé. Appliqué au prochain chargement du modèle.",
+                _llamaCpuOnlyCheckBox));
+
             _imageDiskMemoryCheckBox = new CheckBox
             {
                 Text = "Forcer le CPU",
@@ -8193,6 +8310,7 @@ namespace LocalAIApp
             SetNumericValue(_generationTimeoutUpDown, Settings.GenerationTimeoutSeconds);
             SetNumericValue(_codeExecutionTimeoutUpDown, Settings.CodeExecutionTimeoutSeconds);
             _ssdModelMemoryCheckBox.Checked = Settings.UseMmapForModel;
+            _llamaCpuOnlyCheckBox.Checked = Settings.ForceCpuForLlamaCpp;
             _imageDiskMemoryCheckBox.Checked = Settings.UseDiskForImageMemory;
             SetNumericValue(_imageMemoryLimitUpDown, Settings.ImageEngineMemoryLimitGb);
             SetNumericValue(_imageMinimumFreeDiskUpDown, Settings.ImageMinimumFreeDiskGb);
@@ -8252,6 +8370,7 @@ namespace LocalAIApp
             Settings.GenerationTimeoutSeconds = (int)_generationTimeoutUpDown.Value;
             Settings.CodeExecutionTimeoutSeconds = (int)_codeExecutionTimeoutUpDown.Value;
             Settings.UseMmapForModel = _ssdModelMemoryCheckBox.Checked;
+            Settings.ForceCpuForLlamaCpp = _llamaCpuOnlyCheckBox.Checked;
             Settings.UseDiskForImageMemory = _imageDiskMemoryCheckBox.Checked;
             Settings.ImageEngineMemoryLimitGb = (int)_imageMemoryLimitUpDown.Value;
             Settings.ImageMinimumFreeDiskGb = (int)_imageMinimumFreeDiskUpDown.Value;

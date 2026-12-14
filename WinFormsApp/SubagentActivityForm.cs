@@ -130,6 +130,15 @@ namespace LocalAIApp
             RemoveWaitingPageIfNeeded();
             var paneKey = string.IsNullOrEmpty(sessionId) ? activityId : sessionId + ":" + activityId;
             var pane = GetOrCreateAgentPane(paneKey, model);
+            if (kind == "reset")
+            {
+                pane.Log.Clear();
+                pane.CurrentBlock = "";
+                pane.ThinkingBlockStart = -1;
+                pane.ThinkingBlockLength = 0;
+                SetAgentState(pane, string.IsNullOrWhiteSpace(content) ? "Reprise sur CPU" : content);
+                return;
+            }
             if (kind == "clear_thinking")
             {
                 ClearThinking(pane);

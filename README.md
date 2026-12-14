@@ -4,6 +4,8 @@ Application Windows WinForms (.NET 10) pour exécuter des modèles GGUF avec lla
 
 ## Fonctionnalités
 
+- Moteur llama.cpp CPU inclus, avec détection automatique de CUDA ou Vulkan et confirmation avant tout téléchargement GPU
+- Repli automatique sur le moteur CPU si le moteur GPU ne peut pas charger le modèle ou terminer une génération
 - Génération locale à partir de fichiers `.gguf`
 - Envoi d'images, d'audio et de vidéos aux modèles multimodaux compatibles, avec aperçus et lecteurs dans la conversation
 - Outil `analyze_image` pour qu'un modèle texte ou code, y compris un sous-agent, puisse faire analyser une image par un modèle Omni vision
@@ -49,7 +51,7 @@ powershell -ExecutionPolicy Bypass -File .\WinFormsApp\Installer\build-installer
 
 Le fichier `artifacts\installer\LocalIARunner-Setup-x64.exe` installe l'application en 64 bits sur Windows 10 (version 1809 ou ultérieure) et Windows 11, sans exiger Python, .NET ou les droits administrateur sur le PC cible. La version portable contient aussi ses dépendances et n'a pas besoin d'être installée. `install.bat` génère l'installateur puis le lance.
 
-L'installateur contient les moteurs d'inférence, mais pas les modèles : ils occupent plusieurs Go et doivent être téléchargés séparément ou déjà présents sur le PC. Une connexion Internet reste nécessaire pour télécharger le moteur CUDA de llama.cpp sur un PC NVIDIA. Si le moteur Vulkan d'images ne peut pas démarrer, l'application essaie le moteur CPU inclus. Les générations suivantes réutilisent le serveur et le modèle d'images jusqu'au changement de moteur.
+L'installateur contient llama.cpp CPU et les moteurs d'images, mais pas les modèles : ils occupent plusieurs Go et doivent être téléchargés séparément ou déjà présents sur le PC. Au premier chargement, si CUDA ou Vulkan est détecté pour llama.cpp et que son moteur GPU n'est pas déjà installé, l'application affiche une demande avec les fichiers et leur taille estimée avant le téléchargement. Un refus garde le moteur CPU inclus. Si le moteur GPU échoue au chargement ou pendant la génération, l'application recharge le même modèle sur CPU et relance la requête. Dans **Outils / Paramètres / Performances**, active **Calcul llama.cpp sur CPU uniquement** pour désactiver la détection GPU et utiliser le moteur inclus.
 
 Les licences des composants redistribués sont installées dans le dossier `Licenses`, avec un récapitulatif dans `THIRD-PARTY-NOTICES.txt`.
 
@@ -76,7 +78,7 @@ Dans **Outils / Paramètres / Modèles par défaut**, tu peux choisir le fichier
 
 Dans **Outils / Paramètres / Apparence**, active **Mode sombre** pour appliquer la palette sombre au chat et aux fenêtres de l'application. Le choix est enregistré avec les autres paramètres et désactivé par défaut.
 
-Dans **Outils / Paramètres / Performances**, le mappage SSD des modèles texte reste désactivé par défaut. Le mode **CPU sécurisé pour les images** est aussi désactivé par défaut; quand il est activé, il évite le GPU intégré et laisse l'application réduire la résolution si le moteur manque de mémoire. Le processus du moteur d'image est plafonné à **4 Gio** par défaut (réglable) et la génération s'arrête si le disque système ou le dossier de sortie passe sous **5 Gio libres** (réglable). Ces limites protègent le disque contre une croissance incontrôlée du fichier d'échange. L'application libère le modèle texte pendant la génération d'image, puis le recharge pour poursuivre la conversation.
+Dans **Outils / Paramètres / Performances**, le mappage SSD des modèles texte reste désactivé par défaut. Le mode CPU llama.cpp et le mode **CPU sécurisé pour les images** sont désactivés par défaut; le premier force les discussions sur CPU, le second évite le GPU intégré pour les images. Le moteur d'image peut réduire la résolution s'il manque de mémoire. Son processus est plafonné à **4 Gio** par défaut (réglable) et la génération s'arrête si le disque système ou le dossier de sortie passe sous **5 Gio libres** (réglable). Ces limites protègent le disque contre une croissance incontrôlée du fichier d'échange. L'application libère le modèle texte pendant la génération d'image, puis le recharge pour poursuivre la conversation.
 
 ## Appels d'outils par les modèles
 

@@ -354,6 +354,22 @@ public sealed class ChatPanel : DoubleBufferedPanel
         });
     }
 
+    public void ResetStreamingMessage()
+    {
+        RunOnUi(() =>
+        {
+            _activity = "";
+            if (_streamEntry != null)
+                _entries.Remove(_streamEntry);
+            _streamEntry = null;
+            _isStreaming = false;
+            _streamIsThinking = false;
+            _pendingThinkingMarkup.Clear();
+            RunScript("window.localIA?.setActivity('');");
+            RenderAll(forceBottom: true);
+        });
+    }
+
     public void AppendStreamingToken(string token)
     {
         if (string.IsNullOrEmpty(token))
