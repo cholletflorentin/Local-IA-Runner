@@ -74,6 +74,10 @@ namespace LocalAIApp
         private string _currentConversationTitle = "";
         private bool _currentConversationIsVoice;
         private bool _currentConversationTitleGenerated = false;
+        private bool _currentConversationIsPinned;
+        private string _currentConversationGroup = "";
+        private int? _currentConversationContextSizeOverride;
+        private bool _preserveConversationOnModelChange;
         private bool _conversationTitleRequestPending = false;
         private int? _editingMessageIndex;
         private readonly Dictionary<string, string> _pendingConversationTitleFiles = new(StringComparer.Ordinal);
@@ -188,6 +192,11 @@ namespace LocalAIApp
             _sidebarPanel.NewConversationRequested += OnNewConversation;
             _sidebarPanel.NewVoiceConversationRequested += OnNewVoiceConversation;
             _sidebarPanel.DeleteConversationRequested += OnDeleteConversation;
+            _sidebarPanel.RenameConversationRequested += OnRenameConversation;
+            _sidebarPanel.TogglePinConversationRequested += OnToggleConversationPin;
+            _sidebarPanel.SetConversationGroupRequested += OnSetConversationGroup;
+            _sidebarPanel.ChangeConversationModelRequested += OnChangeConversationModel;
+            _sidebarPanel.SetConversationContextRequested += OnSetConversationContext;
             
             // Chat Area - Fill
             var chatContainer = new Panel { Dock = DockStyle.Fill, BackColor = ThemeColors.Background };
@@ -234,6 +243,9 @@ namespace LocalAIApp
 
             _chatPanel = new ChatPanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 8) };
             _chatPanel.EditMessageRequested += OnEditMessageRequested;
+            _chatPanel.DeleteMessageRequested += OnDeleteMessageRequested;
+            _chatPanel.ForkMessageRequested += OnForkMessageRequested;
+            _chatPanel.TransferMessageRequested += OnTransferMessageRequested;
             chatLayout.Controls.Add(_chatPanel, 0, 0);
 
             _inputPanel = new InputPanel { Dock = DockStyle.Fill, Margin = new Padding(0) };
@@ -954,16 +966,24 @@ namespace LocalAIApp
                 _llamaCppVoices.Clear();
                 _chatPanel.SetSpeechCapability(false);
                 CancelMessageEdit(restoreDraft: true);
-                // Save the old conversation with its old model, then start a
-                // clean history/file for the newly selected model.
-                if (_currentConversation.Count > 0)
+                if (_preserveConversationOnModelChange)
+                {
+                    // A model change from the conversation menu keeps this chat's history.
                     SaveConversation();
+                }
+                else
+                {
+                    // A model selected from the model list starts a clean conversation.
+                    if (_currentConversation.Count > 0)
+                        SaveConversation();
 
-                _currentConversation.Clear();
-                ResetCurrentConversationTitle();
-                _currentConversationFile = CreateNewConversationPath();
-                _chatPanel.Clear();
-                _sidebarPanel.SelectConversation(null);
+                    _currentConversation.Clear();
+                    ResetCurrentConversationOptions();
+                    ResetCurrentConversationTitle();
+                    _currentConversationFile = CreateNewConversationPath();
+                    _chatPanel.Clear();
+                    _sidebarPanel.SelectConversation(null);
+                }
             }
             
             _selectedModelPath = modelPath;
@@ -976,6 +996,8 @@ namespace LocalAIApp
             _statusBar.SetStatus("Modele selectionne: " + modelName, StatusType.Info);
             _inputPanel.SetModelSelected(true, modelName);
             RequestModelCapabilities(modelPath);
+            if (_preserveConversationOnModelChange && _currentConversation.Count > 0)
+                SaveConversation();
         }
 
         private static string GetModelDisplayName(string modelPath)
@@ -1286,7 +1308,7 @@ namespace LocalAIApp
                 restore_model_path = _selectedModelPath,
                 ngl = _appSettings.Ngl,
                 threads = _appSettings.Threads > 0 ? _appSettings.Threads : Environment.ProcessorCount,
-                context_size = _appSettings.ContextSize,
+                context_size = GetCurrentConversationContextSize(),
                 use_mmap = _appSettings.UseMmapForModel,
                 timeout_seconds = GenerationTimeoutSeconds
             };
@@ -1428,7 +1450,7 @@ namespace LocalAIApp
                 voice = useConfiguredOutputModel ? "" : _appSettings.LlamaCppVoice,
                 ngl = _appSettings.Ngl,
                 threads = _appSettings.Threads > 0 ? _appSettings.Threads : Environment.ProcessorCount,
-                context_size = _appSettings.ContextSize,
+                context_size = GetCurrentConversationContextSize(),
                 use_mmap = _appSettings.UseMmapForModel,
                 timeout_seconds = GenerationTimeoutSeconds
             }), exception =>
@@ -2035,9 +2057,9 @@ namespace LocalAIApp
                                 }
                                 else
                                 {
-                                    if (msg.PromptTokens is int promptTokens && _appSettings.ContextSize > 0)
+                                    if (msg.PromptTokens is int promptTokens && GetCurrentConversationContextSize() > 0)
                                     {
-                                        var contextSize = Math.Max(0, _appSettings.ContextSize);
+                                        var contextSize = GetCurrentConversationContextSize();
                                         var contextUsed = promptTokens + Math.Max(0, msg.CompletionTokens ?? 0);
                                         var remainingTokens = Math.Max(0, contextSize - contextUsed);
                                         _statusBar.SetStatus(
@@ -2370,6 +2392,144 @@ namespace LocalAIApp
             _statusBar.SetStatus("Modification du message : renvoyez-le pour reprendre le contexte à cet endroit.", StatusType.Info);
         }
 
+        private void OnDeleteMessageRequested(int conversationIndex)
+        {
+            if (_isGenerating || _imageGenerationActive || _isVoiceRecording || _isTranscribingVoice || _pendingSpeechMessages.Count > 0 ||
+                conversationIndex < 0 || conversationIndex >= _currentConversation.Count)
+                return;
+
+            var message = _currentConversation[conversationIndex];
+            var excerpt = (message.Content ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            if (excerpt.Length > 90) excerpt = excerpt.Substring(0, 87) + "...";
+            var prompt = string.Equals(message.Role, "user", StringComparison.OrdinalIgnoreCase)
+                ? "Supprimer ce message utilisateur et les réponses qui le suivent jusqu'au prochain message utilisateur ?\n\n" + excerpt
+                : "Supprimer ce message de l'historique ?\n\n" + excerpt;
+            if (MessageBox.Show(this, prompt, "Supprimer un message", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                return;
+
+            var removeEnd = conversationIndex + 1;
+            if (string.Equals(message.Role, "user", StringComparison.OrdinalIgnoreCase))
+            {
+                while (removeEnd < _currentConversation.Count &&
+                       !string.Equals(_currentConversation[removeEnd].Role, "user", StringComparison.OrdinalIgnoreCase))
+                    removeEnd++;
+            }
+            _currentConversation.RemoveRange(conversationIndex, removeEnd - conversationIndex);
+            if (_currentConversation.Count == 0)
+            {
+                try { if (File.Exists(_currentConversationFile)) File.Delete(_currentConversationFile); } catch { }
+                ResetCurrentConversationOptions();
+                ResetCurrentConversationTitle();
+                _currentConversationFile = CreateNewConversationPath();
+                _chatPanel.Clear();
+                LoadConversationList();
+                _sidebarPanel.SelectConversation(null);
+                return;
+            }
+
+            if (conversationIndex == 0)
+            {
+                var firstPrompt = _currentConversation.FirstOrDefault(item => item.Role == "user")?.Content?.Trim() ?? "Conversation";
+                _currentConversationTitle = firstPrompt.Length > 50 ? firstPrompt.Substring(0, 47).TrimEnd() + "..." : firstPrompt;
+                _currentConversationTitleGenerated = true;
+                _chatPanel.SetConversationTitle(_currentConversationTitle);
+            }
+            _chatPanel.RenderMessages(_currentConversation);
+            SaveConversation();
+        }
+
+        private void OnForkMessageRequested(int conversationIndex)
+        {
+            if (_isGenerating || _imageGenerationActive || _isVoiceRecording || _isTranscribingVoice || _pendingSpeechMessages.Count > 0 ||
+                conversationIndex < 0 || conversationIndex >= _currentConversation.Count)
+                return;
+
+            SaveConversation();
+            var priorTitle = _currentConversationTitle;
+            var group = _currentConversationGroup;
+            var contextOverride = _currentConversationContextSizeOverride;
+            var forkedMessages = _currentConversation.Take(conversationIndex + 1)
+                .Select(message => new Message
+                {
+                    Role = message.Role,
+                    Content = message.Content,
+                    Timestamp = message.Timestamp,
+                    Attachments = (message.Attachments ?? new List<ChatAttachment>()).ToList(),
+                    ComparisonGroupId = message.ComparisonGroupId,
+                    ModelName = message.ModelName,
+                    IsComparisonSecondary = message.IsComparisonSecondary
+                })
+                .ToList();
+
+            CancelMessageEdit(restoreDraft: true);
+            _currentConversation = forkedMessages;
+            ResetCurrentConversationTitle();
+            _currentConversationIsPinned = false;
+            _currentConversationGroup = group;
+            _currentConversationContextSizeOverride = contextOverride;
+            _currentConversationTitle = "Branche - " + (string.IsNullOrWhiteSpace(priorTitle) ? "Conversation" : priorTitle);
+            _currentConversationTitleGenerated = true;
+            _currentConversationFile = CreateNewConversationPath();
+            _chatPanel.SetConversationTitle(_currentConversationTitle);
+            _chatPanel.RenderMessages(_currentConversation);
+            ApplyVoiceConversationMode();
+            SaveConversation();
+            _statusBar.SetStatus("Branche créée à partir du message sélectionné.", StatusType.Success);
+        }
+
+        private void OnTransferMessageRequested(int conversationIndex)
+        {
+            if (_isGenerating || _imageGenerationActive || _isVoiceRecording || _isTranscribingVoice || _pendingSpeechMessages.Count > 0 ||
+                conversationIndex < 0 || conversationIndex >= _currentConversation.Count ||
+                !string.Equals(_currentConversation[conversationIndex].Role, "user", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            var choices = GetAvailableLocalModelPaths()
+                .Where(path => !string.Equals(path, _selectedModelPath, StringComparison.OrdinalIgnoreCase))
+                .Select(path => new LocalModelInfo { Name = GetModelDisplayName(path), Path = path, Type = ModelType.GGUF })
+                .ToList();
+            if (choices.Count == 0)
+            {
+                _chatPanel.AddSystemMessage("Aucun autre modèle GGUF n'est disponible. Ajoute ou détecte d'abord un modèle dans Fichiers.", MessageType.Warning);
+                return;
+            }
+
+            using var dialog = new Form
+            {
+                Text = "Transférer la requête",
+                ClientSize = new Size(470, 150),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MinimizeBox = false,
+                MaximizeBox = false,
+                ShowInTaskbar = false,
+                BackColor = ThemeColors.Background,
+                ForeColor = ThemeColors.TextPrimary,
+                Font = new Font("Segoe UI", 9.5f)
+            };
+            var label = new Label { Text = "Choisis le modèle qui recevra cette requête dans une nouvelle conversation :", Left = 14, Top = 14, Width = 442, Height = 34, ForeColor = ThemeColors.TextPrimary };
+            var modelPicker = new ComboBox { Left = 14, Top = 52, Width = 442, DropDownStyle = ComboBoxStyle.DropDownList,
+                DisplayMember = nameof(LocalModelInfo.Name), DataSource = choices, BackColor = ThemeColors.CodeBackground, ForeColor = ThemeColors.TextPrimary };
+            var send = new ModernButton { Text = "Transférer", Left = 270, Top = 101, Width = 88, Height = 34, DialogResult = DialogResult.OK };
+            var cancel = new ModernButton { Text = "Annuler", Left = 368, Top = 101, Width = 88, Height = 34, DialogResult = DialogResult.Cancel,
+                BackColorNormal = ThemeColors.SurfaceHover, BackColorHover = ThemeColors.BorderLight, TextColor = ThemeColors.TextPrimary };
+            dialog.Controls.AddRange(new Control[] { label, modelPicker, send, cancel });
+            dialog.AcceptButton = send;
+            dialog.CancelButton = cancel;
+            if (dialog.ShowDialog(this) != DialogResult.OK || modelPicker.SelectedItem is not LocalModelInfo target)
+                return;
+
+            var sourceMessage = _currentConversation[conversationIndex];
+            var text = sourceMessage.Content ?? "";
+            var attachments = (sourceMessage.Attachments ?? new List<ChatAttachment>()).ToList();
+            SaveConversation();
+            StartNewConversation(voiceMode: false);
+            _sidebarPanel.SelectModel(target.Path);
+            OnModelSelected(this, target.Path);
+            _inputPanel.SetDraftMessage(text, attachments);
+            OnSendMessage(this, EventArgs.Empty);
+        }
+
         private void OnMessageEditCancelled(object sender, EventArgs e)
         {
             _editingMessageIndex = null;
@@ -2588,7 +2748,7 @@ namespace LocalAIApp
                         .Select(value => value.Trim().Replace("\\n", "\n", StringComparison.Ordinal))
                         .Where(value => value.Length > 0)
                         .ToArray(),
-                    context_size = _appSettings.ContextSize,
+                    context_size = GetCurrentConversationContextSize(),
                     ngl = _appSettings.Ngl,
                     threads = _appSettings.Threads > 0 ? _appSettings.Threads : Environment.ProcessorCount,
                     use_mmap = _appSettings.UseMmapForModel,
@@ -2857,6 +3017,7 @@ namespace LocalAIApp
             CancelMessageEdit(restoreDraft: true);
             _currentConversation.Clear();
             _currentConversationIsVoice = voiceMode;
+            ResetCurrentConversationOptions();
             ResetCurrentConversationTitle();
             _currentConversationFile = CreateNewConversationPath();
             _chatPanel.Clear();
@@ -2887,6 +3048,7 @@ namespace LocalAIApp
                         CancelMessageEdit(restoreDraft: true);
                         _currentConversation.Clear();
                         _currentConversationIsVoice = false;
+                        ResetCurrentConversationOptions();
                         ResetCurrentConversationTitle();
                         _currentConversationFile = CreateNewConversationPath();
                         _chatPanel.Clear();
@@ -2900,6 +3062,181 @@ namespace LocalAIApp
                     _statusBar.SetStatus("Erreur suppression: " + ex.Message, StatusType.Error);
                 }
             }
+        }
+
+        private ConversationData? ReadConversationData(string filename)
+        {
+            try
+            {
+                var path = Path.Combine(_conversationsDir, filename);
+                return File.Exists(path)
+                    ? JsonConvert.DeserializeObject<ConversationData>(File.ReadAllText(path))
+                    : null;
+            }
+            catch { return null; }
+        }
+
+        private bool IsCurrentConversationFile(string filename)
+        {
+            var path = Path.Combine(_conversationsDir, filename);
+            return string.Equals(Path.GetFullPath(path), Path.GetFullPath(_currentConversationFile), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void WriteConversationData(string filename, ConversationData data)
+        {
+            var path = Path.Combine(_conversationsDir, filename);
+            File.WriteAllText(path, JsonConvert.SerializeObject(data, Formatting.Indented));
+            LoadConversationList();
+        }
+
+        private void OnRenameConversation(string filename)
+        {
+            var data = ReadConversationData(filename);
+            if (data == null) return;
+            var currentTitle = data.Title ?? Path.GetFileNameWithoutExtension(filename);
+            var title = PromptForText("Renommer la conversation", "Nom de la conversation :", currentTitle);
+            if (title == null || string.IsNullOrWhiteSpace(title)) return;
+            title = title.Trim();
+
+            if (IsCurrentConversationFile(filename))
+            {
+                _currentConversationTitle = title;
+                _currentConversationTitleGenerated = true;
+                _chatPanel.SetConversationTitle(title);
+                SaveConversation();
+            }
+            else
+            {
+                data.Title = title;
+                data.TitleGenerated = true;
+                WriteConversationData(filename, data);
+            }
+        }
+
+        private void OnToggleConversationPin(string filename)
+        {
+            var data = ReadConversationData(filename);
+            if (data == null) return;
+            if (IsCurrentConversationFile(filename))
+            {
+                _currentConversationIsPinned = !_currentConversationIsPinned;
+                SaveConversation();
+            }
+            else
+            {
+                data.IsPinned = !data.IsPinned;
+                WriteConversationData(filename, data);
+            }
+        }
+
+        private void OnSetConversationGroup(string filename)
+        {
+            var data = ReadConversationData(filename);
+            if (data == null) return;
+            var group = PromptForText("Groupe de conversation", "Nom du groupe (vide pour retirer le groupe) :", data.GroupName ?? "");
+            if (group == null) return;
+            group = group.Trim();
+            if (IsCurrentConversationFile(filename))
+            {
+                _currentConversationGroup = group;
+                SaveConversation();
+            }
+            else
+            {
+                data.GroupName = group;
+                WriteConversationData(filename, data);
+            }
+        }
+
+        private void OnChangeConversationModel(string filename, string modelPath)
+        {
+            if (!File.Exists(modelPath) || IsMmprojFile(modelPath) ||
+                !string.Equals(Path.GetExtension(modelPath), ".gguf", StringComparison.OrdinalIgnoreCase))
+                return;
+            if (_isGenerating || _imageGenerationActive || _isTranscribingVoice || _isVoiceRecording || _pendingSpeechMessages.Count > 0)
+            {
+                _chatPanel.AddSystemMessage("Termine ou annule l'activité en cours avant de changer le modèle de la conversation.", MessageType.Info);
+                return;
+            }
+
+            if (IsCurrentConversationFile(filename))
+            {
+                SaveConversation();
+                _preserveConversationOnModelChange = true;
+                try
+                {
+                    _sidebarPanel.SelectModel(modelPath);
+                    OnModelSelected(this, modelPath);
+                }
+                finally { _preserveConversationOnModelChange = false; }
+                return;
+            }
+
+            var data = ReadConversationData(filename);
+            if (data == null) return;
+            data.ModelPath = modelPath;
+            WriteConversationData(filename, data);
+        }
+
+        private void OnSetConversationContext(string filename, bool clearOverride, int? currentOverride)
+        {
+            var data = ReadConversationData(filename);
+            if (data == null) return;
+            int? contextSize = null;
+            if (!clearOverride)
+            {
+                var initial = (currentOverride ?? _appSettings.ContextSize).ToString();
+                var value = PromptForText("Contexte personnalisé", "Taille du contexte en tokens (1 à 4 194 304) :", initial);
+                if (value == null) return;
+                if (!int.TryParse(value.Trim(), out var parsed) || parsed is < 1 or > 4194304)
+                {
+                    MessageBox.Show(this, "Saisis un nombre entier compris entre 1 et 4 194 304.", "Taille de contexte invalide", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                contextSize = parsed;
+            }
+
+            if (IsCurrentConversationFile(filename))
+            {
+                _currentConversationContextSizeOverride = contextSize;
+                SaveConversation();
+                _statusBar.SetStatus(contextSize.HasValue
+                    ? $"Contexte de cette conversation : {contextSize.Value:N0} tokens"
+                    : $"Contexte des paramètres : {_appSettings.ContextSize:N0} tokens", StatusType.Info);
+            }
+            else
+            {
+                data.ContextSizeOverride = contextSize;
+                WriteConversationData(filename, data);
+            }
+        }
+
+        private string? PromptForText(string title, string prompt, string initialValue)
+        {
+            using var dialog = new Form
+            {
+                Text = title,
+                ClientSize = new Size(440, 142),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MinimizeBox = false,
+                MaximizeBox = false,
+                ShowInTaskbar = false,
+                BackColor = ThemeColors.Background,
+                ForeColor = ThemeColors.TextPrimary,
+                Font = new Font("Segoe UI", 9.5f)
+            };
+            var label = new Label { Text = prompt, Left = 14, Top = 14, Width = 412, Height = 24, ForeColor = ThemeColors.TextPrimary };
+            var input = new TextBox { Left = 14, Top = 43, Width = 412, Text = initialValue ?? "", BorderStyle = BorderStyle.FixedSingle,
+                BackColor = ThemeColors.CodeBackground, ForeColor = ThemeColors.TextPrimary };
+            var ok = new ModernButton { Text = "Valider", Left = 244, Top = 91, Width = 86, Height = 34, DialogResult = DialogResult.OK };
+            var cancel = new ModernButton { Text = "Annuler", Left = 340, Top = 91, Width = 86, Height = 34, DialogResult = DialogResult.Cancel,
+                BackColorNormal = ThemeColors.SurfaceHover, BackColorHover = ThemeColors.BorderLight, TextColor = ThemeColors.TextPrimary };
+            dialog.Controls.AddRange(new Control[] { label, input, ok, cancel });
+            dialog.AcceptButton = ok;
+            dialog.CancelButton = cancel;
+            dialog.Shown += (_, _) => { input.Focus(); input.SelectAll(); };
+            return dialog.ShowDialog(this) == DialogResult.OK ? input.Text : null;
         }
 
         private void OnOpenConversationsFolder(object sender, EventArgs e)
@@ -3754,7 +4091,10 @@ namespace LocalAIApp
                     UpdatedAt = DateTime.Now,
                     Title = title,
                     TitleGenerated = _currentConversationTitleGenerated,
-                    IsVoiceConversation = _currentConversationIsVoice
+                    IsVoiceConversation = _currentConversationIsVoice,
+                    IsPinned = _currentConversationIsPinned,
+                    GroupName = _currentConversationGroup,
+                    ContextSizeOverride = _currentConversationContextSizeOverride
                 };
 
                 var json = JsonConvert.SerializeObject(data, Formatting.Indented);
@@ -3813,6 +4153,18 @@ namespace LocalAIApp
             _streamingConversationTitle.Clear();
             _streamingConversationTitleId = "";
         }
+
+        private void ResetCurrentConversationOptions()
+        {
+            _currentConversationIsPinned = false;
+            _currentConversationGroup = "";
+            _currentConversationContextSizeOverride = null;
+        }
+
+        private int GetCurrentConversationContextSize() =>
+            _currentConversationContextSizeOverride is > 0
+                ? _currentConversationContextSizeOverride.Value
+                : Math.Max(0, _appSettings.ContextSize);
 
         private void ClearPendingConversationTitleRequests()
         {
@@ -4035,7 +4387,17 @@ namespace LocalAIApp
         private void LoadConversationList()
         {
             var files = Directory.GetFiles(_conversationsDir, "*.json")
-                .OrderByDescending(f => File.GetLastWriteTime(f))
+                .OrderByDescending(f =>
+                {
+                    try { return JsonConvert.DeserializeObject<ConversationData>(File.ReadAllText(f))?.IsPinned ?? false; }
+                    catch { return false; }
+                })
+                .ThenBy(f =>
+                {
+                    try { return JsonConvert.DeserializeObject<ConversationData>(File.ReadAllText(f))?.GroupName ?? ""; }
+                    catch { return ""; }
+                }, StringComparer.CurrentCultureIgnoreCase)
+                .ThenByDescending(f => File.GetLastWriteTime(f))
                 .Select(f => Path.GetFileName(f))
                 .ToArray();
             _sidebarPanel.LoadConversations(files);
@@ -4053,6 +4415,11 @@ namespace LocalAIApp
                     ResetCurrentConversationTitle();
                     _currentConversation = data.Messages ?? new List<Message>();
                     _currentConversationIsVoice = data.IsVoiceConversation;
+                    _currentConversationIsPinned = data.IsPinned;
+                    _currentConversationGroup = data.GroupName ?? "";
+                    _currentConversationContextSizeOverride = data.ContextSizeOverride is > 0
+                        ? data.ContextSizeOverride
+                        : null;
                     _currentConversationTitle = !string.IsNullOrWhiteSpace(data.Title)
                         ? data.Title
                         : Path.GetFileNameWithoutExtension(file).Replace("conversation_", "");
@@ -4347,6 +4714,9 @@ namespace LocalAIApp
         public string Title { get; set; }
         public bool? TitleGenerated { get; set; }
         public bool IsVoiceConversation { get; set; }
+        public bool IsPinned { get; set; }
+        public string GroupName { get; set; } = "";
+        public int? ContextSizeOverride { get; set; }
     }
 
     public class PythonMessage
@@ -5231,6 +5601,17 @@ namespace LocalAIApp
             _inputBox.SelectionStart = _inputBox.TextLength;
         }
 
+        public void SetDraftMessage(string text, IEnumerable<ChatAttachment>? attachments)
+        {
+            _inputBox.Text = text ?? "";
+            _attachments.Clear();
+            _attachments.AddRange(attachments ?? Enumerable.Empty<ChatAttachment>());
+            UpdateAttachmentLabel();
+            _inputBox.SelectionStart = _inputBox.TextLength;
+            _inputBox.Focus();
+            UpdateInteractionState();
+        }
+
         public void SetVoiceMode(bool enabled, bool microphoneAvailable)
         {
             _voiceMode = enabled;
@@ -5500,6 +5881,11 @@ namespace LocalAIApp
         public event EventHandler NewConversationRequested;
         public event EventHandler NewVoiceConversationRequested;
         public event EventHandler<string> DeleteConversationRequested;
+        public event Action<string>? RenameConversationRequested;
+        public event Action<string>? TogglePinConversationRequested;
+        public event Action<string>? SetConversationGroupRequested;
+        public event Action<string, string>? ChangeConversationModelRequested;
+        public event Action<string, bool, int?>? SetConversationContextRequested;
 
         private TextBox _folderTextBox;
         private ModernButton _browseBtn;
@@ -5993,6 +6379,10 @@ namespace LocalAIApp
             var name = _conversationTitlePreviews.TryGetValue(filename, out var titlePreview)
                 ? titlePreview
                 : data?.Title ?? Path.GetFileNameWithoutExtension(filename).Replace("conversation_", "");
+            if (data?.IsPinned == true)
+                name = "[EPINGLE] " + name;
+            if (!string.IsNullOrWhiteSpace(data?.GroupName))
+                name = "[" + data.GroupName.Trim() + "] " + name;
             using var titleFont = new Font("Segoe UI", 10.5f, FontStyle.Bold);
             using var previewFont = new Font("Segoe UI", 9.5f);
             using var timeFont = new Font("Segoe UI", 9.5f);
@@ -6070,6 +6460,18 @@ namespace LocalAIApp
 
         private void ShowConvContextMenu(Point location)
         {
+            if (_conversationsListBox.SelectedItem is not string selectedFile)
+                return;
+
+            ConversationData? selectedData = null;
+            try
+            {
+                var path = Path.Combine(_conversationsDirectory ?? "", selectedFile);
+                if (File.Exists(path))
+                    selectedData = JsonConvert.DeserializeObject<ConversationData>(File.ReadAllText(path));
+            }
+            catch { }
+
             var menu = new ContextMenuStrip
             {
                 BackColor = ThemeColors.Surface,
@@ -6082,6 +6484,42 @@ namespace LocalAIApp
                 if (_conversationsListBox.SelectedItem is string f) ConversationSelected?.Invoke(this, f);
             });
             loadItem.ForeColor = ThemeColors.TextPrimary;
+
+            var renameItem = new ToolStripMenuItem("Renommer", null, (_, _) =>
+                RenameConversationRequested?.Invoke(selectedFile));
+            renameItem.ForeColor = ThemeColors.TextPrimary;
+
+            var pinItem = new ToolStripMenuItem(selectedData?.IsPinned == true ? "Désépingler" : "Épingler en haut", null, (_, _) =>
+                TogglePinConversationRequested?.Invoke(selectedFile));
+            pinItem.ForeColor = ThemeColors.TextPrimary;
+
+            var groupItem = new ToolStripMenuItem("Définir ou retirer un groupe…", null, (_, _) =>
+                SetConversationGroupRequested?.Invoke(selectedFile));
+            groupItem.ForeColor = ThemeColors.TextPrimary;
+
+            var modelMenu = new ToolStripMenuItem("Changer le modèle de cette conversation");
+            foreach (var model in _modelsListBox.Items.OfType<LocalModelInfo>()
+                         .Where(model => model.Type == ModelType.GGUF && !string.IsNullOrWhiteSpace(model.Path) &&
+                                         !Path.GetFileNameWithoutExtension(model.Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase)))
+            {
+                var modelItem = new ToolStripMenuItem(model.Name);
+                modelItem.ForeColor = ThemeColors.TextPrimary;
+                modelItem.Click += (_, _) => ChangeConversationModelRequested?.Invoke(selectedFile, model.Path);
+                modelMenu.DropDownItems.Add(modelItem);
+            }
+            modelMenu.Enabled = modelMenu.DropDownItems.Count > 0;
+            modelMenu.ForeColor = ThemeColors.TextPrimary;
+
+            var contextMenu = new ToolStripMenuItem("Contexte personnalisé");
+            var setContextItem = new ToolStripMenuItem("Définir la taille…", null, (_, _) =>
+                SetConversationContextRequested?.Invoke(selectedFile, false, selectedData?.ContextSizeOverride));
+            var clearContextItem = new ToolStripMenuItem("Utiliser la valeur des paramètres", null, (_, _) =>
+                SetConversationContextRequested?.Invoke(selectedFile, true, null));
+            setContextItem.ForeColor = ThemeColors.TextPrimary;
+            clearContextItem.ForeColor = ThemeColors.TextPrimary;
+            contextMenu.DropDownItems.Add(setContextItem);
+            contextMenu.DropDownItems.Add(clearContextItem);
+            contextMenu.ForeColor = ThemeColors.TextPrimary;
             
             var deleteItem = new ToolStripMenuItem("Supprimer", null, (s, e) => 
             {
@@ -6090,6 +6528,11 @@ namespace LocalAIApp
             deleteItem.ForeColor = ThemeColors.Error;
 
             menu.Items.Add(loadItem);
+            menu.Items.Add(renameItem);
+            menu.Items.Add(pinItem);
+            menu.Items.Add(groupItem);
+            menu.Items.Add(modelMenu);
+            menu.Items.Add(contextMenu);
             menu.Items.Add(new ToolStripSeparator { ForeColor = ThemeColors.Border });
             menu.Items.Add(deleteItem);
             

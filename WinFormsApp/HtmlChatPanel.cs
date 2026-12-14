@@ -36,6 +36,9 @@ public sealed class ChatPanel : DoubleBufferedPanel
 
     public event Action<int>? EditMessageRequested;
     public event Action<int>? SpeakMessageRequested;
+    public event Action<int>? DeleteMessageRequested;
+    public event Action<int>? ForkMessageRequested;
+    public event Action<int>? TransferMessageRequested;
 
     public ChatPanel()
     {
@@ -503,6 +506,27 @@ public sealed class ChatPanel : DoubleBufferedPanel
                     var conversationIndex = (int?)request["conversationIndex"];
                     if (conversationIndex is >= 0)
                         EditMessageRequested?.Invoke(conversationIndex.Value);
+                    break;
+                }
+                case "deleteMessage":
+                {
+                    var conversationIndex = (int?)request["conversationIndex"];
+                    if (conversationIndex is >= 0)
+                        DeleteMessageRequested?.Invoke(conversationIndex.Value);
+                    break;
+                }
+                case "forkMessage":
+                {
+                    var conversationIndex = (int?)request["conversationIndex"];
+                    if (conversationIndex is >= 0)
+                        ForkMessageRequested?.Invoke(conversationIndex.Value);
+                    break;
+                }
+                case "transferMessage":
+                {
+                    var conversationIndex = (int?)request["conversationIndex"];
+                    if (conversationIndex is >= 0)
+                        TransferMessageRequested?.Invoke(conversationIndex.Value);
                     break;
                 }
                 case "readAloud":
