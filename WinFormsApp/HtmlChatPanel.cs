@@ -30,6 +30,7 @@ public sealed class ChatPanel : DoubleBufferedPanel
     private bool _closing;
     private bool _browserInitializationStarted;
     private bool _speechSupported;
+    private bool _voiceConversationMode;
     private readonly HashSet<int> _speechPendingMessageIndices = new();
     private readonly System.Windows.Forms.Timer _initializationWatchdog = new() { Interval = 30_000 };
 
@@ -112,6 +113,15 @@ public sealed class ChatPanel : DoubleBufferedPanel
         RunOnUi(() =>
         {
             _speechSupported = supported;
+            RenderAll(forceBottom: false);
+        });
+    }
+
+    public void SetVoiceConversationMode(bool enabled)
+    {
+        RunOnUi(() =>
+        {
+            _voiceConversationMode = enabled;
             RenderAll(forceBottom: false);
         });
     }
@@ -718,7 +728,8 @@ public sealed class ChatPanel : DoubleBufferedPanel
     {
         if (!_documentReady || IsDisposed)
             return;
-        var json = ToJson(_entries.Select(entry => entry.ToViewModel(_speechSupported, _speechPendingMessageIndices)).ToArray());
+        var json = ToJson(_entries.Select(entry => entry.ToViewModel(
+            _speechSupported, _speechPendingMessageIndices, _voiceConversationMode)).ToArray());
         RunScript($"window.localIA?.render({json}, {(forceBottom ? "true" : "false")});");
         RunScript($"window.localIA?.setActivity({ToJson(_activity)});");
     }
@@ -730,7 +741,8 @@ public sealed class ChatPanel : DoubleBufferedPanel
         var index = _entries.IndexOf(_streamEntry);
         if (index < 0)
             return;
-        var json = ToJson(_streamEntry.ToViewModel(_speechSupported, _speechPendingMessageIndices));
+        var json = ToJson(_streamEntry.ToViewModel(
+            _speechSupported, _speechPendingMessageIndices, _voiceConversationMode));
         RunScript($"window.localIA?.updateStreaming({index}, {json});");
     }
 
@@ -796,7 +808,7 @@ public sealed class ChatPanel : DoubleBufferedPanel
         public List<ChatAttachment> Attachments { get; set; } = new();
         public List<ComparisonColumn> Comparison { get; set; } = new();
 
-        public object ToViewModel(bool speechSupported, ISet<int> speechPendingMessageIndices) => new
+        public object ToViewModel(bool speechSupported, ISet<int> speechPendingMessageIndices, bool voiceConversationMode) => new
         {
             role = Role,
             sender = Sender,
@@ -806,7 +818,8 @@ public sealed class ChatPanel : DoubleBufferedPanel
             systemKind = SystemKind,
             streaming = IsStreaming,
             conversationIndex = ConversationIndex,
-            canSpeak = Role == "assistant" && speechSupported && ConversationIndex >= 0,
+            canSpeak = Role == "assistant" && (speechSupported || voiceConversationMode) && ConversationIndex >= 0,
+            voiceConversation = voiceConversationMode,
             speechPending = speechPendingMessageIndices.Contains(ConversationIndex),
             attachments = Attachments.Select(attachment => new
             {
@@ -831,5 +844,4 @@ public sealed class ChatPanel : DoubleBufferedPanel
         public string Content { get; set; } = "";
     }
 }
-
 

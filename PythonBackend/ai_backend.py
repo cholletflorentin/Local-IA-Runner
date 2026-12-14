@@ -3132,14 +3132,130 @@ class LlamaCppBackend:
         text = re.sub(r"\s+", " ", text).strip()
         return text
 
-    def synthesize_speech(self, text, voice="", model_path="", timeout=900, message_index=-1):
+    @staticmethod
+    def _same_model_path(first, second):
+        if not first or not second:
+            return not first and not second
+        return os.path.normcase(os.path.abspath(str(first))) == os.path.normcase(os.path.abspath(str(second)))
+
+    def transcribe_voice(self, audio_path, model_path, restore_model_path="", ngl=99,
+                         threads=None, context_size=4096, use_mmap=False, timeout=900):
+        """Transcribe a short WAV recording with a temporary llama-server model."""
+        if not self._tts_request_lock.acquire(blocking=False):
+            self.send({"type": "voice_transcription_error", "content": "Une autre opération audio est déjà en cours."})
+            return
+        # A cancelled chat generation can leave this event set after its
+        # worker exits. Audio work starts only when the UI is idle, so clear it
+        # before loading the temporary speech model.
+        self._cancel_requested.clear()
+
+        audio_file = Path(str(audio_path or "")).expanduser()
+        requested_model = str(model_path or "").strip()
+        with self._server_state_lock:
+            original_model = self.model_path or ""
+        model_to_restore = str(restore_model_path or original_model or "").strip()
+        transcript = ""
+        error_message = ""
+        try:
+            timeout = max(30, min(7200, int(timeout)))
+            if not audio_file.is_file():
+                raise FileNotFoundError("L’enregistrement vocal temporaire est introuvable.")
+            if not requested_model or not Path(requested_model).is_file():
+                raise FileNotFoundError("Le modèle GGUF de transcription choisi n’existe pas.")
+            if audio_file.stat().st_size > 64 * 1024 * 1024:
+                raise ValueError("L’enregistrement vocal dépasse la limite de 64 Mio.")
+
+            self.send({"type": "voice_transcription_start", "content": "Chargement du modèle de transcription…"})
+            if not self._same_model_path(requested_model, self.model_path):
+                if not self.load_model(requested_model, ngl=ngl, threads=threads,
+                                       context_size=context_size, use_mmap=use_mmap, notify_ui=False):
+                    raise RuntimeError("Impossible de charger le modèle choisi pour la transcription.")
+
+            with self._server_state_lock:
+                port = self._server_port if self._server_ready else None
+            if port is None:
+                raise RuntimeError("Le serveur llama.cpp de transcription n’est pas prêt.")
+
+            boundary = "----LocalIARunnerVoice" + uuid.uuid4().hex
+            audio_bytes = audio_file.read_bytes()
+            filename = audio_file.name.replace('"', "_").replace("\r", "_").replace("\n", "_")
+            body = b"".join((
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nlocal-model\r\n".encode("ascii"),
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: audio/wav\r\n\r\n".encode("ascii"),
+                audio_bytes,
+                f"\r\n--{boundary}--\r\n".encode("ascii")
+            ))
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{int(port)}/v1/audio/transcriptions",
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Accept": "application/json"
+                }
+            )
+            self.send({"type": "voice_transcription_start", "content": "Transcription de l’audio…"})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise RuntimeError("La réponse de transcription dépasse 1 Mio.")
+            result = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(result, dict):
+                transcript = str(result.get("text") or result.get("transcript") or "").strip()
+            elif isinstance(result, str):
+                transcript = result.strip()
+            if not transcript:
+                raise RuntimeError("Le modèle de transcription n’a renvoyé aucun texte.")
+        except urllib.error.HTTPError as error:
+            details = error.read(4096).decode("utf-8", errors="replace").strip()
+            error_message = f"La transcription llama.cpp a échoué (HTTP {error.code})" + (f" : {details}" if details else ".")
+        except Exception as error:
+            error_message = str(error)
+        finally:
+            try:
+                audio_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                if (model_to_restore and Path(model_to_restore).is_file() and
+                        not self._same_model_path(model_to_restore, self.model_path)):
+                    try:
+                        restored = self.load_model(model_to_restore, ngl=ngl, threads=threads,
+                                                   context_size=context_size, use_mmap=use_mmap, notify_ui=False)
+                    except Exception as restore_exception:
+                        restored = False
+                        restore_error = str(restore_exception)
+                    if not restored:
+                        restore_error = "Le modèle du chat n’a pas pu être rechargé après la transcription." + (
+                            f" {restore_error}" if restore_error else ""
+                        )
+                        error_message = f"{error_message}\n{restore_error}" if error_message else restore_error
+            finally:
+                self._tts_request_lock.release()
+
+        if error_message:
+            self.send({"type": "voice_transcription_error", "content": error_message})
+        else:
+            self.send({"type": "voice_transcription_complete", "content": transcript})
+
+    def synthesize_speech(self, text, voice="", model_path="", restore_model_path="",
+                          ngl=99, threads=None, context_size=4096, use_mmap=False,
+                          timeout=900, message_index=-1):
         if not self._tts_request_lock.acquire(blocking=False):
             self.send({"type": "tts_error", "message_index": message_index,
                        "content": "Une lecture vocale est déjà en cours."})
             return
+        self._cancel_requested.clear()
 
         output_path = None
         temporary_path = None
+        generated = False
+        error_message = ""
+        restore_error = ""
+        target_model = str(model_path or "").strip()
+        with self._server_state_lock:
+            original_model = self.model_path or ""
+        model_to_restore = str(restore_model_path or original_model or "").strip()
         try:
             try:
                 timeout = max(30, min(7200, int(timeout)))
@@ -3151,10 +3267,16 @@ class LlamaCppBackend:
             if len(speech_text) > 20000:
                 speech_text = speech_text[:20000]
 
+            self.send({"type": "tts_start", "message_index": message_index})
+            if target_model and not self._same_model_path(target_model, self.model_path):
+                if not self.load_model(target_model, ngl=ngl, threads=threads,
+                                       context_size=context_size, use_mmap=use_mmap, notify_ui=False):
+                    raise RuntimeError("Impossible de charger le modèle choisi pour la synthèse vocale.")
+
             _, voices, supports_tts, active_model_path = self._get_tts_model_metadata()
             if not active_model_path:
                 raise RuntimeError("Aucun modèle llama.cpp n'est actuellement chargé.")
-            if model_path and os.path.normcase(os.path.abspath(model_path)) != os.path.normcase(os.path.abspath(active_model_path)):
+            if target_model and not self._same_model_path(target_model, active_model_path):
                 raise RuntimeError("Le modèle actif a changé. Sélectionnez de nouveau un modèle audio-compatible.")
             if not supports_tts:
                 raise RuntimeError(
@@ -3186,7 +3308,6 @@ class LlamaCppBackend:
                 method="POST",
                 headers={"Content-Type": "application/json", "Accept": "audio/wav"}
             )
-            self.send({"type": "tts_start", "message_index": message_index})
 
             media_root = self._chat_media_directory().expanduser().resolve()
             output_directory = media_root / "generated" / "voice"
@@ -3209,29 +3330,51 @@ class LlamaCppBackend:
             if len(header) < 12 or header[:4] not in (b"RIFF", b"RF64") or header[8:12] != b"WAVE":
                 raise RuntimeError("llama-server n'a pas renvoyé un fichier WAV lisible.")
             os.replace(temporary_path, output_path)
-            self.send({
-                "type": "tts_complete",
-                "message_index": message_index,
-                "path": str(output_path),
-                "voice": voice
-            })
+            generated = True
         except urllib.error.HTTPError as error:
             details = error.read(4096).decode("utf-8", errors="replace").strip()
-            self.send({
-                "type": "tts_error",
-                "message_index": message_index,
-                "content": f"llama.cpp a refusé la génération vocale (HTTP {error.code})" +
-                           (f" : {details}" if details else ".")
-            })
+            error_message = f"llama.cpp a refusé la génération vocale (HTTP {error.code})" + (f" : {details}" if details else ".")
         except Exception as error:
-            self.send({"type": "tts_error", "message_index": message_index, "content": str(error)})
+            error_message = str(error)
         finally:
             if temporary_path is not None:
                 try:
                     Path(temporary_path).unlink(missing_ok=True)
                 except OSError:
                     pass
-            self._tts_request_lock.release()
+            try:
+                if (model_to_restore and Path(model_to_restore).is_file() and
+                        not self._same_model_path(model_to_restore, self.model_path)):
+                    try:
+                        restored = self.load_model(model_to_restore, ngl=ngl, threads=threads,
+                                                   context_size=context_size, use_mmap=use_mmap, notify_ui=False)
+                    except Exception as restore_exception:
+                        restored = False
+                        restore_error = str(restore_exception)
+                    if not restored:
+                        restore_error = "Le modèle du chat n’a pas pu être rechargé après la synthèse vocale." + (
+                            f" {restore_error}" if restore_error else ""
+                        )
+                if restore_error:
+                    error_message = f"{error_message}\n{restore_error}" if error_message else restore_error
+            finally:
+                self._tts_request_lock.release()
+
+        if error_message or not generated:
+            if output_path is not None:
+                try:
+                    Path(output_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.send({"type": "tts_error", "message_index": message_index,
+                       "content": error_message or "La synthèse vocale n’a pas produit de fichier audio."})
+        else:
+            self.send({
+                "type": "tts_complete",
+                "message_index": message_index,
+                "path": str(output_path),
+                "voice": voice
+            })
 
     def _new_request_connection(self):
         with self._server_state_lock:
@@ -3276,6 +3419,8 @@ class LlamaCppBackend:
             "presence_penalty": params.get("presence_penalty", 0.0),
             "frequency_penalty": params.get("frequency_penalty", 0.0),
         }
+        if stream:
+            body["stream_options"] = {"include_usage": True}
         reasoning_effort = params.get("reasoning_effort", "default")
         if reasoning_effort != "default":
             body["reasoning_effort"] = reasoning_effort
@@ -6385,6 +6530,8 @@ class LlamaCppBackend:
         connection = None
         full_response = ""
         stream_error = None
+        prompt_tokens = None
+        completion_tokens = None
         cancelled = False
         reasoning_markup_open = False
         reasoning_markup_start = -1
@@ -6430,6 +6577,17 @@ class LlamaCppBackend:
                     except json.JSONDecodeError:
                         continue
 
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict):
+                        try:
+                            prompt_tokens = max(0, int(usage.get("prompt_tokens")))
+                        except (TypeError, ValueError):
+                            pass
+                        try:
+                            completion_tokens = max(0, int(usage.get("completion_tokens")))
+                        except (TypeError, ValueError):
+                            pass
+
                     choices = chunk.get("choices", [])
                     delta = choices[0].get("delta", {}) if choices else {}
                     content = self._api_text(delta.get("content", ""))
@@ -6464,7 +6622,24 @@ class LlamaCppBackend:
             if self._cancel_requested.is_set():
                 cancelled = True
             else:
-                stream_error = f"Stream error: {str(e)}"
+                error_detail = str(e)
+                lowered_error = error_detail.lower()
+                context_error_markers = (
+                    "exceed_context_size", "context size exceeded", "context length exceeded",
+                    "prompt is too long", "prompt too long", "too many tokens",
+                    "maximum context length", "exceeds the context window",
+                    "exceeds the available context", "exceed the available context",
+                    "input length exceeds", "number of tokens in the prompt",
+                    "n_prompt_tokens", "n_ctx",
+                )
+                if any(marker in lowered_error for marker in context_error_markers):
+                    stream_error = (
+                        "Le contexte du modèle est trop long pour sa fenêtre disponible. "
+                        "Réduis l’historique ou les fichiers joints, ou augmente la taille du contexte. "
+                        f"Détail du moteur : {error_detail}"
+                    )
+                else:
+                    stream_error = f"Stream error: {error_detail}"
         finally:
             if connection is not None:
                 self._clear_request_connection(connection)
@@ -6476,7 +6651,9 @@ class LlamaCppBackend:
             "type": "stream_end",
             "content": full_response,
             "cancelled": cancelled or self._cancel_requested.is_set(),
-            "error": stream_error
+            "error": stream_error,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens
         })
 
 def configure_stdio_encoding():
@@ -6641,12 +6818,34 @@ def main():
                 active_threads = [thread for thread in active_threads if thread.is_alive()]
                 active_threads.append(t)
 
+            elif req_type == "transcribe_voice":
+                t = threading.Thread(
+                    target=backend.transcribe_voice,
+                    args=(request.get("audio_path", ""),
+                          request.get("model_path", ""),
+                          request.get("restore_model_path", ""),
+                          request.get("ngl", 99),
+                          request.get("threads"),
+                          request.get("context_size", 4096),
+                          request.get("use_mmap", False),
+                          request.get("timeout_seconds", 900)),
+                    daemon=False
+                )
+                t.start()
+                active_threads = [thread for thread in active_threads if thread.is_alive()]
+                active_threads.append(t)
+
             elif req_type == "synthesize_speech":
                 t = threading.Thread(
                     target=backend.synthesize_speech,
                     args=(request.get("content", request.get("text", "")),
                           request.get("voice", ""),
                           request.get("model_path", ""),
+                          request.get("restore_model_path", ""),
+                          request.get("ngl", 99),
+                          request.get("threads"),
+                          request.get("context_size", 4096),
+                          request.get("use_mmap", False),
                           request.get("timeout_seconds", 900),
                           request.get("message_index", -1)),
                     daemon=False
@@ -6692,5 +6891,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 

@@ -7,12 +7,15 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using NAudio.Wave;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using System.Speech.Synthesis;
 
 namespace LocalAIApp
 {
@@ -50,11 +53,26 @@ namespace LocalAIApp
         private bool _supportsLlamaCppSpeech;
         private List<string> _llamaCppVoices = new();
         private readonly Dictionary<int, Message> _pendingSpeechMessages = new();
+        private readonly HashSet<int> _speechAutoPlayMessageIndices = new();
+        private WaveInEvent? _voiceRecorder;
+        private WaveFileWriter? _voiceRecordingWriter;
+        private string _voiceRecordingPath = "";
+        private string _voiceTranscriptionAudioPath = "";
+        private bool _isVoiceRecording;
+        private bool _discardVoiceRecording;
+        private bool _isTranscribingVoice;
+        private bool _isClosing;
+        private DateTime _voiceRecordingStartedAt;
+        private readonly System.Windows.Forms.Timer _voiceRecordingTimer = new() { Interval = 250 };
+        private readonly object _voiceRecordingLock = new();
+        private WaveOutEvent? _voicePlaybackOutput;
+        private AudioFileReader? _voicePlaybackReader;
         private string _pendingBackendError = "";
         private bool _imageGenerationActive = false;
         private string _selectedModelName = "";
         private string _currentConversationId = Guid.NewGuid().ToString("N");
         private string _currentConversationTitle = "";
+        private bool _currentConversationIsVoice;
         private bool _currentConversationTitleGenerated = false;
         private bool _conversationTitleRequestPending = false;
         private int? _editingMessageIndex;
@@ -105,6 +123,7 @@ namespace LocalAIApp
                 FlushPendingStreamingTokens();
                 UpdateGenerationSpeedIndicator();
             };
+            _voiceRecordingTimer.Tick += (_, _) => UpdateVoiceRecordingStatus();
             Log("=== MainForm constructor START ===");
             
             _conversationsDir = Path.Combine(
@@ -167,6 +186,7 @@ namespace LocalAIApp
             _sidebarPanel.ModelSelected += OnModelSelected;
             _sidebarPanel.ConversationSelected += OnConversationSelected;
             _sidebarPanel.NewConversationRequested += OnNewConversation;
+            _sidebarPanel.NewVoiceConversationRequested += OnNewVoiceConversation;
             _sidebarPanel.DeleteConversationRequested += OnDeleteConversation;
             
             // Chat Area - Fill
@@ -221,6 +241,7 @@ namespace LocalAIApp
             _inputPanel.CancelClicked += OnCancelGeneration;
             _inputPanel.MessageEditCancelled += OnMessageEditCancelled;
             _chatPanel.SpeakMessageRequested += OnSpeakMessageRequested;
+            _inputPanel.VoiceRecordClicked += OnVoiceRecordClicked;
             chatLayout.Controls.Add(_inputPanel, 0, 1);
 
             var chatSurface = new RoundedPanel { BackColor = ThemeColors.Surface, Padding = new Padding(0), Dock = DockStyle.Fill };
@@ -427,7 +448,8 @@ namespace LocalAIApp
         private void ScanModelsFolder(bool forceFullScan = false, bool forceQuickScan = false)
         {
             var modelFolder = _modelsFolder ?? "";
-            var searchAllDrives = forceFullScan || (!forceQuickScan && _appSettings.SearchAllDrivesForModels);
+            // Full-disk model scans are available only from the explicit menu action.
+            var searchAllDrives = forceFullScan;
             var defaultTextModelPath = _appSettings.DefaultTextModelPath ?? "";
             var scanCancellation = new System.Threading.CancellationTokenSource();
             var previousScan = System.Threading.Interlocked.Exchange(ref _modelsScanCancellation, scanCancellation);
@@ -589,6 +611,7 @@ namespace LocalAIApp
                                 _llamaCppVoices.Clear();
                                 _chatPanel.SetSpeechCapability(false);
                                 _inputPanel.SetModelSelected(false);
+                                _statusBar.SetModel("Aucun modèle");
                             }
 
                             _sidebarPanel.LoadModels(models, preferredModel?.Path);
@@ -870,6 +893,13 @@ namespace LocalAIApp
 
         private void OnModelSelected(object sender, string modelPath)
         {
+            if (_isVoiceRecording || _isTranscribingVoice)
+            {
+                _chatPanel.AddSystemMessage("Terminez ou annulez la transcription vocale avant de changer de modèle.", MessageType.Info);
+                if (!string.IsNullOrEmpty(_selectedModelPath))
+                    _sidebarPanel.SelectModel(_selectedModelPath);
+                return;
+            }
             if (_pendingSpeechMessages.Count > 0)
             {
                 _chatPanel.AddSystemMessage("Attendez la fin de la génération vocale avant de changer de modèle.", MessageType.Info);
@@ -941,6 +971,7 @@ namespace LocalAIApp
             _selectedModelName = modelName;
             UpdateComparisonControls();
             _chatPanel.SetModelName(modelName);
+            _statusBar.SetModel(modelName);
             
             _statusBar.SetStatus("Modele selectionne: " + modelName, StatusType.Info);
             _inputPanel.SetModelSelected(true, modelName);
@@ -1062,6 +1093,243 @@ namespace LocalAIApp
             });
         }
 
+        private void OnVoiceRecordClicked(object? sender, EventArgs e)
+        {
+            if (_isVoiceRecording)
+            {
+                StopVoiceRecording();
+                return;
+            }
+            StartVoiceRecording();
+        }
+
+        private void StartVoiceRecording()
+        {
+            var inputModelPath = (_appSettings.VoiceInputModelPath ?? "").Trim();
+            if (!_currentConversationIsVoice || !File.Exists(inputModelPath))
+            {
+                _chatPanel.AddSystemMessage("Choisis un modèle GGUF de transcription vocale dans les paramètres.", MessageType.Warning);
+                return;
+            }
+            if (!_isPythonReady || _isGenerating || _isTranscribingVoice || _imageGenerationActive ||
+                _pendingSpeechMessages.Count > 0)
+            {
+                _chatPanel.AddSystemMessage("Attends la fin de l’opération en cours avant d’enregistrer ta voix.", MessageType.Info);
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(_selectedModelPath) || !File.Exists(_selectedModelPath))
+            {
+                _chatPanel.AddSystemMessage("Sélectionne d’abord le modèle de texte qui répondra dans la liste de gauche.", MessageType.Warning);
+                return;
+            }
+
+            var path = Path.Combine(Path.GetTempPath(), "LocalIARunner-voice-" + Guid.NewGuid().ToString("N") + ".wav");
+            WaveInEvent? recorder = null;
+            WaveFileWriter? writer = null;
+            try
+            {
+                recorder = new WaveInEvent
+                {
+                    WaveFormat = new WaveFormat(16000, 16, 1),
+                    BufferMilliseconds = 100,
+                    NumberOfBuffers = 3
+                };
+                writer = new WaveFileWriter(path, recorder.WaveFormat);
+                var activeRecorder = recorder;
+                recorder.DataAvailable += (_, audio) =>
+                {
+                    var limitReached = false;
+                    lock (_voiceRecordingLock)
+                    {
+                        if (!ReferenceEquals(activeRecorder, _voiceRecorder) || _voiceRecordingWriter == null)
+                            return;
+                        _voiceRecordingWriter.Write(audio.Buffer, 0, audio.BytesRecorded);
+                        limitReached = _voiceRecordingWriter.Length >= 16000L * 2 * 300;
+                    }
+                    if (limitReached && IsHandleCreated && !IsDisposed)
+                    {
+                        try
+                        {
+                            BeginInvoke(new Action(() =>
+                            {
+                                if (_isVoiceRecording)
+                                {
+                                    _inputPanel.SetVoiceRecording(true, "Durée maximale atteinte · transcription en cours…");
+                                    StopVoiceRecording();
+                                }
+                            }));
+                        }
+                        catch { }
+                    }
+                };
+                recorder.RecordingStopped += (_, stopped) =>
+                {
+                    if (IsDisposed || !IsHandleCreated)
+                        return;
+                    try
+                    {
+                        if (InvokeRequired)
+                            BeginInvoke(new Action(() => FinishVoiceRecording(activeRecorder, stopped.Exception)));
+                        else
+                            FinishVoiceRecording(activeRecorder, stopped.Exception);
+                    }
+                    catch { }
+                };
+
+                _voiceRecorder = recorder;
+                _voiceRecordingWriter = writer;
+                _voiceRecordingPath = path;
+                _discardVoiceRecording = false;
+                _isVoiceRecording = true;
+                _voiceRecordingStartedAt = DateTime.Now;
+                _inputPanel.SetVoiceRecording(true, "Enregistrement · appuie de nouveau pour terminer.");
+                _voiceRecordingTimer.Start();
+                recorder.StartRecording();
+            }
+            catch (Exception exception)
+            {
+                _voiceRecordingTimer.Stop();
+                _isVoiceRecording = false;
+                _voiceRecorder = null;
+                _voiceRecordingWriter = null;
+                try { writer?.Dispose(); } catch { }
+                try { recorder?.Dispose(); } catch { }
+                try { File.Delete(path); } catch { }
+                _inputPanel.SetVoiceRecording(false, "Le microphone n’a pas pu démarrer.");
+                _chatPanel.AddSystemMessage("Impossible d’enregistrer le microphone : " + exception.Message, MessageType.Error);
+            }
+        }
+
+        private void StopVoiceRecording(bool discard = false)
+        {
+            var recorder = _voiceRecorder;
+            if (recorder == null)
+                return;
+            _discardVoiceRecording = discard;
+            _isVoiceRecording = false;
+            _voiceRecordingTimer.Stop();
+            _inputPanel.SetVoiceRecording(false, discard ? "Enregistrement annulé." : "Transcription de l’audio…");
+            _inputPanel.SetVoiceProcessing(!discard, discard ? "Enregistrement annulé." : "Transcription de l’audio…");
+            try { recorder.StopRecording(); }
+            catch (Exception exception) { FinishVoiceRecording(recorder, exception); }
+        }
+
+        private void FinishVoiceRecording(WaveInEvent recorder, Exception? error)
+        {
+            string path;
+            bool discard;
+            lock (_voiceRecordingLock)
+            {
+                if (!ReferenceEquals(recorder, _voiceRecorder))
+                    return;
+                path = _voiceRecordingPath;
+                discard = _discardVoiceRecording;
+                try { _voiceRecordingWriter?.Dispose(); } catch { }
+                _voiceRecordingWriter = null;
+                _voiceRecorder = null;
+                _voiceRecordingPath = "";
+                _isVoiceRecording = false;
+            }
+            _voiceRecordingTimer.Stop();
+            try { recorder.Dispose(); } catch { }
+
+            if (discard)
+            {
+                try { File.Delete(path); } catch { }
+                _inputPanel.SetVoiceProcessing(false, "Enregistrement annulé. Appuie sur le bouton pour parler.");
+                return;
+            }
+            if (error != null)
+            {
+                try { File.Delete(path); } catch { }
+                FailVoiceTranscription("L’enregistrement du microphone a échoué : " + error.Message);
+                return;
+            }
+            TranscribeVoiceRecording(path);
+        }
+
+        private void UpdateVoiceRecordingStatus()
+        {
+            if (!_isVoiceRecording)
+            {
+                _voiceRecordingTimer.Stop();
+                return;
+            }
+            var elapsed = DateTime.Now - _voiceRecordingStartedAt;
+            if (elapsed >= TimeSpan.FromMinutes(5))
+            {
+                _inputPanel.SetVoiceRecording(true, "Limite de 5 minutes atteinte · transcription…");
+                StopVoiceRecording();
+                return;
+            }
+            _inputPanel.SetVoiceRecording(true,
+                $"Enregistrement · {elapsed.Minutes:00}:{elapsed.Seconds:00} · appuie pour terminer");
+        }
+
+        private void TranscribeVoiceRecording(string audioPath)
+        {
+            if (!_isPythonReady)
+            {
+                try { File.Delete(audioPath); } catch { }
+                FailVoiceTranscription("Le backend local n’est pas prêt.");
+                return;
+            }
+            _voiceTranscriptionAudioPath = audioPath;
+            _isTranscribingVoice = true;
+            _inputPanel.SetVoiceProcessing(true, "Transcription de l’audio…");
+            _statusBar.SetStatus("Transcription vocale avec llama.cpp…", StatusType.Info);
+            var request = new
+            {
+                type = "transcribe_voice",
+                audio_path = audioPath,
+                model_path = _appSettings.VoiceInputModelPath,
+                restore_model_path = _selectedModelPath,
+                ngl = _appSettings.Ngl,
+                threads = _appSettings.Threads > 0 ? _appSettings.Threads : Environment.ProcessorCount,
+                context_size = _appSettings.ContextSize,
+                use_mmap = _appSettings.UseMmapForModel,
+                timeout_seconds = GenerationTimeoutSeconds
+            };
+            QueuePythonBackendWrite(JsonConvert.SerializeObject(request), exception =>
+            {
+                if (!IsDisposed && IsHandleCreated)
+                    BeginInvoke(new Action(() => FailVoiceTranscription(exception.Message)));
+            });
+        }
+
+        private void CompleteVoiceTranscription(string transcript)
+        {
+            _isTranscribingVoice = false;
+            DeleteVoiceTranscriptionAudio();
+            _inputPanel.SetVoiceProcessing(false, "Transcription prête · tu peux parler de nouveau.");
+            if (string.IsNullOrWhiteSpace(transcript))
+            {
+                FailVoiceTranscription("Aucune parole n’a été détectée. Réessaie en parlant plus près du microphone.");
+                return;
+            }
+            _inputPanel.SetInputText(transcript.Trim());
+            OnSendMessage(this, EventArgs.Empty);
+        }
+
+        private void FailVoiceTranscription(string error)
+        {
+            _isTranscribingVoice = false;
+            DeleteVoiceTranscriptionAudio();
+            _inputPanel.SetVoiceProcessing(false, "La transcription a échoué. Appuie pour réessayer.");
+            _statusBar.SetStatus("Erreur de transcription vocale", StatusType.Error);
+            _chatPanel.AddSystemMessage(error, MessageType.Error);
+        }
+
+        private void DeleteVoiceTranscriptionAudio()
+        {
+            var path = _voiceTranscriptionAudioPath;
+            _voiceTranscriptionAudioPath = "";
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                try { File.Delete(path); } catch { }
+            }
+        }
+
         private void RequestLlamaCppSpeechCapabilities(string modelPath)
         {
             if (!_isPythonReady || string.IsNullOrWhiteSpace(modelPath))
@@ -1084,14 +1352,21 @@ namespace LocalAIApp
 
         private void OnSpeakMessageRequested(int messageIndex)
         {
-            if (messageIndex < 0 || messageIndex >= _currentConversation.Count ||
-                !_supportsLlamaCppSpeech || _isGenerating)
+            if (_isVoiceRecording || _isTranscribingVoice)
+            {
+                _chatPanel.SetSpeechPending(messageIndex, false);
+                _chatPanel.AddSystemMessage(
+                    "Terminez la transcription vocale avant de lancer la lecture d’une réponse.",
+                    MessageType.Info);
+                return;
+            }
+            if (messageIndex < 0 || messageIndex >= _currentConversation.Count || _isGenerating)
             {
                 _chatPanel.SetSpeechPending(messageIndex, false);
                 _chatPanel.AddSystemMessage(
                     _isGenerating
                         ? "Attendez la fin de la réponse avant de lancer sa lecture vocale."
-                        : "Le modèle chargé ne prend pas en charge la génération vocale llama.cpp.",
+                        : "La réponse à lire n’existe plus dans cette conversation.",
                     MessageType.Info);
                 return;
             }
@@ -1104,9 +1379,43 @@ namespace LocalAIApp
                 return;
             }
 
+            var existingAudio = message.Attachments?.FirstOrDefault(attachment =>
+                string.Equals(attachment.Kind, "audio", StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(attachment.Path));
+            if (existingAudio != null)
+            {
+                PlayVoiceAudio(existingAudio.Path);
+                return;
+            }
+
+            var configuredOutputModel = _currentConversationIsVoice
+                ? (_appSettings.VoiceOutputModelPath ?? "").Trim()
+                : "";
+            var useConfiguredOutputModel = configuredOutputModel.Length > 0 && File.Exists(configuredOutputModel);
+            var useCurrentModelTts = _supportsLlamaCppSpeech && !string.IsNullOrWhiteSpace(_selectedModelPath);
+            if (!useConfiguredOutputModel && !useCurrentModelTts)
+            {
+                if (!_currentConversationIsVoice)
+                {
+                    _chatPanel.SetSpeechPending(messageIndex, false);
+                    _chatPanel.AddSystemMessage("Le modèle chargé ne prend pas en charge la génération vocale llama.cpp.", MessageType.Info);
+                    return;
+                }
+
+                if (_pendingSpeechMessages.ContainsKey(messageIndex))
+                    return;
+                _pendingSpeechMessages[messageIndex] = message;
+                _speechAutoPlayMessageIndices.Add(messageIndex);
+                _chatPanel.SetSpeechPending(messageIndex, true);
+                _statusBar.SetStatus("Préparation de la lecture vocale Windows…", StatusType.Info);
+                _ = GenerateWindowsSpeechAsync(messageIndex, message);
+                return;
+            }
+
             if (_pendingSpeechMessages.ContainsKey(messageIndex))
                 return;
             _pendingSpeechMessages[messageIndex] = message;
+            _speechAutoPlayMessageIndices.Add(messageIndex);
             _chatPanel.SetSpeechPending(messageIndex, true);
             _statusBar.SetStatus("Génération de la voix avec llama.cpp…", StatusType.Info);
             QueuePythonBackendWrite(JsonConvert.SerializeObject(new
@@ -1114,8 +1423,13 @@ namespace LocalAIApp
                 type = "synthesize_speech",
                 content = message.Content,
                 message_index = messageIndex,
-                model_path = _selectedModelPath,
-                voice = _appSettings.LlamaCppVoice,
+                model_path = useConfiguredOutputModel ? configuredOutputModel : _selectedModelPath,
+                restore_model_path = _selectedModelPath,
+                voice = useConfiguredOutputModel ? "" : _appSettings.LlamaCppVoice,
+                ngl = _appSettings.Ngl,
+                threads = _appSettings.Threads > 0 ? _appSettings.Threads : Environment.ProcessorCount,
+                context_size = _appSettings.ContextSize,
+                use_mmap = _appSettings.UseMmapForModel,
                 timeout_seconds = GenerationTimeoutSeconds
             }), exception =>
             {
@@ -1124,9 +1438,101 @@ namespace LocalAIApp
             });
         }
 
+        private async Task GenerateWindowsSpeechAsync(int messageIndex, Message message)
+        {
+            string? outputPath = null;
+            try
+            {
+                var speechText = GetSpeechText(message.Content);
+                if (string.IsNullOrWhiteSpace(speechText))
+                    throw new InvalidOperationException("Cette réponse ne contient pas de texte lisible.");
+                var outputDirectory = Path.Combine(ChatMediaStorage.Root, "generated", "voice");
+                Directory.CreateDirectory(outputDirectory);
+                outputPath = Path.Combine(outputDirectory, "windows-voice-" + Guid.NewGuid().ToString("N") + ".wav");
+                await Task.Run(() =>
+                {
+                    using var synthesizer = new SpeechSynthesizer();
+                    synthesizer.SetOutputToWaveFile(outputPath);
+                    synthesizer.Speak(speechText);
+                });
+                if (!IsDisposed && IsHandleCreated && !_isClosing)
+                    BeginInvoke(new Action(() => CompleteSpeechMessage(new PythonMessage
+                    {
+                        MessageIndex = messageIndex,
+                        Path = outputPath
+                    })));
+                else if (!string.IsNullOrWhiteSpace(outputPath))
+                {
+                    try { File.Delete(outputPath); } catch { }
+                }
+            }
+            catch (Exception exception)
+            {
+                if (!string.IsNullOrWhiteSpace(outputPath))
+                {
+                    try { File.Delete(outputPath); } catch { }
+                }
+                if (!IsDisposed && IsHandleCreated && !_isClosing)
+                    BeginInvoke(new Action(() => CompleteSpeechError(messageIndex, exception.Message)));
+            }
+        }
+
+        private static string GetSpeechText(string? content)
+        {
+            var text = content ?? "";
+            text = Regex.Replace(text, @"<think>.*?</think>", " ", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            text = Regex.Replace(text, @"```.*?```", " bloc de code omis. ", RegexOptions.Singleline);
+            text = Regex.Replace(text, @"\[([^\]]+)\]\([^)]+\)", "$1");
+            text = Regex.Replace(text, @"<[^>]+>", " ");
+            text = Regex.Replace(text, @"[`*_#>|]", " ");
+            text = Regex.Replace(text, @"^\s*[-+]\s+", "", RegexOptions.Multiline);
+            return Regex.Replace(text, @"\s+", " ").Trim();
+        }
+
+        private void PlayVoiceAudio(string path)
+        {
+            StopVoiceAudio();
+            try
+            {
+                var reader = new AudioFileReader(path);
+                var output = new WaveOutEvent();
+                _voicePlaybackReader = reader;
+                _voicePlaybackOutput = output;
+                output.PlaybackStopped += (_, _) =>
+                {
+                    if (ReferenceEquals(_voicePlaybackOutput, output))
+                    {
+                        _voicePlaybackOutput = null;
+                        _voicePlaybackReader = null;
+                    }
+                    try { reader.Dispose(); } catch { }
+                    try { output.Dispose(); } catch { }
+                };
+                output.Init(reader);
+                output.Play();
+            }
+            catch (Exception exception)
+            {
+                StopVoiceAudio();
+                _chatPanel.AddSystemMessage("Impossible de lire le fichier vocal : " + exception.Message, MessageType.Error);
+            }
+        }
+
+        private void StopVoiceAudio()
+        {
+            var output = _voicePlaybackOutput;
+            var reader = _voicePlaybackReader;
+            _voicePlaybackOutput = null;
+            _voicePlaybackReader = null;
+            try { output?.Stop(); } catch { }
+            try { reader?.Dispose(); } catch { }
+            try { output?.Dispose(); } catch { }
+        }
+
         private void CompleteSpeechError(int messageIndex, string error)
         {
             _pendingSpeechMessages.Remove(messageIndex);
+            _speechAutoPlayMessageIndices.Remove(messageIndex);
             _chatPanel.SetSpeechPending(messageIndex, false);
             _chatPanel.AddSystemMessage("La lecture vocale a échoué : " + error, MessageType.Error);
             if (!_isGenerating)
@@ -1138,6 +1544,7 @@ namespace LocalAIApp
             var messageIndex = message.MessageIndex ?? -1;
             if (!_pendingSpeechMessages.Remove(messageIndex, out var targetMessage))
                 return;
+            var shouldAutoPlay = _speechAutoPlayMessageIndices.Remove(messageIndex);
             _chatPanel.SetSpeechPending(messageIndex, false);
 
             var activeMessage = _currentConversation.FirstOrDefault(item => ReferenceEquals(item, targetMessage));
@@ -1165,6 +1572,8 @@ namespace LocalAIApp
                 activeMessage.Attachments.Add(attachment);
                 _chatPanel.RenderMessages(_currentConversation);
                 SaveConversation();
+                if (shouldAutoPlay)
+                    PlayVoiceAudio(attachment.Path);
                 _statusBar.SetStatus("Audio vocal ajouté à la réponse", StatusType.Success);
             }
             catch (Exception exception)
@@ -1426,11 +1835,18 @@ namespace LocalAIApp
                             _chatPanel.RenderMessages(_currentConversation);
                             SaveConversation();
                             _statusBar.SetStatus("Pret", StatusType.Success);
+                            if (_currentConversationIsVoice &&
+                                !string.IsNullOrWhiteSpace(_appSettings.VoiceOutputModelPath) &&
+                                !string.IsNullOrWhiteSpace(responseContent))
+                                OnSpeakMessageRequested(_currentConversation.Count - 1);
                             ApplyPendingUpdateWhenIdle();
                             break;
                         case "generation_start":
                             MarkGenerationProgress();
                             _isStreamingResponse = true;
+                            _statusBar.SetStatus(
+                                "Réflexion en cours · " + (_selectedModelName.Length > 0 ? _selectedModelName : "modèle local"),
+                                StatusType.Info);
                             _streamRenderTimer.Start();
                             break;
                         case "generation_pause":
@@ -1486,6 +1902,9 @@ namespace LocalAIApp
                                     _chatPanel.ShowThinkingActivity();
                                 else
                                 {
+                                    _statusBar.SetStatus(
+                                        "Réflexion en cours · " + (_selectedModelName.Length > 0 ? _selectedModelName : "modèle local"),
+                                        StatusType.Info);
                                     _chatPanel.AppendThinkingPreviewToken(msg.Content);
                                 }
                             }
@@ -1512,7 +1931,12 @@ namespace LocalAIApp
                                 if (tokenComparisonStage > 0)
                                     _modelComparisonForm?.AppendToken(tokenComparisonStage, msg.Content);
                                 else
+                                {
+                                    _statusBar.SetStatus(
+                                        "Réponse en cours · " + (_selectedModelName.Length > 0 ? _selectedModelName : "modèle local"),
+                                        StatusType.Info);
                                     QueueStreamingToken(msg.Content);
+                                }
                             }
                             break;
                         case "stream_end":
@@ -1572,6 +1996,7 @@ namespace LocalAIApp
                                 Log("stream message finalized");
                                 var streamMedia = ImportGeneratedMedia(msg.Media);
                                 var completedComparisonStage = _comparisonGenerationStage;
+                                var completedAssistantIndex = -1;
                                 if (!string.IsNullOrWhiteSpace(msg.Content) || streamMedia.Count > 0 || completedComparisonStage > 0)
                                 {
                                     _currentConversation.Add(new Message
@@ -1586,6 +2011,7 @@ namespace LocalAIApp
                                             : completedComparisonStage == 2 ? _comparisonSecondaryModelName : "",
                                         IsComparisonSecondary = completedComparisonStage == 2
                                     });
+                                    completedAssistantIndex = _currentConversation.Count - 1;
                                     _chatPanel.RenderMessages(_currentConversation);
                                     SaveConversation();
                                 }
@@ -1609,8 +2035,22 @@ namespace LocalAIApp
                                 }
                                 else
                                 {
-                                    _statusBar.SetStatus("Pret", StatusType.Success);
+                                    if (msg.PromptTokens is int promptTokens && _appSettings.ContextSize > 0)
+                                    {
+                                        var contextSize = Math.Max(0, _appSettings.ContextSize);
+                                        var contextUsed = promptTokens + Math.Max(0, msg.CompletionTokens ?? 0);
+                                        var remainingTokens = Math.Max(0, contextSize - contextUsed);
+                                        _statusBar.SetStatus(
+                                            $"Contexte : {contextUsed:N0} utilisés · {remainingTokens:N0} restants sur {contextSize:N0} tokens",
+                                            StatusType.Success);
+                                    }
+                                    else
+                                        _statusBar.SetStatus("Prêt", StatusType.Success);
                                 }
+                                if (_currentConversationIsVoice && completedAssistantIndex >= 0 &&
+                                    !string.IsNullOrWhiteSpace(_appSettings.VoiceOutputModelPath) &&
+                                    string.IsNullOrWhiteSpace(streamError) && !msg.Cancelled && !generationTimedOut)
+                                    OnSpeakMessageRequested(completedAssistantIndex);
                                 System.Diagnostics.Debug.WriteLine($"[C# stream_end] Flags reset, isGenerating={_isGenerating}");
                             } catch (Exception ex) {
                                 System.Diagnostics.Debug.WriteLine($"[C# stream_end ERROR] {ex.Message}\n{ex.StackTrace}");
@@ -1694,6 +2134,16 @@ namespace LocalAIApp
                             break;
                         case "tts_error":
                             CompleteSpeechError(msg.MessageIndex ?? -1, msg.Content ?? "Erreur inconnue.");
+                            break;
+                        case "voice_transcription_start":
+                            _statusBar.SetStatus(msg.Content ?? "Transcription de l’audio…", StatusType.Info);
+                            _inputPanel.SetVoiceProcessing(true, msg.Content ?? "Transcription de l’audio…");
+                            break;
+                        case "voice_transcription_complete":
+                            CompleteVoiceTranscription(msg.Content ?? "");
+                            break;
+                        case "voice_transcription_error":
+                            FailVoiceTranscription(msg.Content ?? "Erreur inconnue pendant la transcription.");
                             break;
                         case "model_capabilities":
                             if (!string.IsNullOrWhiteSpace(msg.ModelPath) &&
@@ -2056,10 +2506,17 @@ namespace LocalAIApp
             {
                 // Build history with system prompt
                 var history = new List<object>();
-                if (!_appSettings.UltraLiteMode && !string.IsNullOrWhiteSpace(_appSettings.SystemPrompt))
+                var systemPrompt = _appSettings.UltraLiteMode ? "" : (_appSettings.SystemPrompt ?? "");
+                if (!_appSettings.UltraLiteMode && _appSettings.IncludeCurrentDateTime)
                 {
-                    history.Add(new { role = "system", content = _appSettings.SystemPrompt });
+                    var localNow = DateTimeOffset.Now;
+                    var currentTimeInstruction = $"Date et heure locales actuelles : {localNow:yyyy-MM-dd HH:mm:ss} ({TimeZoneInfo.Local.Id}).";
+                    systemPrompt = string.IsNullOrWhiteSpace(systemPrompt)
+                        ? currentTimeInstruction
+                        : systemPrompt.TrimEnd() + "\n\n" + currentTimeInstruction;
                 }
+                if (!string.IsNullOrWhiteSpace(systemPrompt))
+                    history.Add(new { role = "system", content = systemPrompt });
                 // Conversation titles are file/sidebar metadata, never chat messages or model history.
                 // The current message is also sent as `prompt`; do not include it twice in history.
                 history.AddRange(_currentConversation
@@ -2078,7 +2535,7 @@ namespace LocalAIApp
                     }));
 
                 var firstUserMessage = _currentConversation.FirstOrDefault(message => message.Role == "user");
-                shouldGenerateConversationTitle = !_appSettings.UltraLiteMode &&
+                shouldGenerateConversationTitle = !_appSettings.UltraLiteMode && _appSettings.EnableConversationNaming &&
                     !_currentConversationTitleGenerated &&
                     !_conversationTitleRequestPending &&
                     firstUserMessage != null &&
@@ -2145,7 +2602,7 @@ namespace LocalAIApp
                     available_local_models = _appSettings.UltraLiteMode || compareEnabled ? Array.Empty<string>() : GetAvailableLocalModelPaths(),
                     available_subagent_models = _appSettings.UltraLiteMode || compareEnabled ? Array.Empty<string>() : GetAvailableSubagentModelPaths(),
                     code_workspace = _appSettings.UltraLiteMode ? "" : _appSettings.CodeWorkspace,
-                    default_image_model_path = _appSettings.UltraLiteMode ? "" : _appSettings.DefaultImageModelPath,
+                    default_image_model_path = _appSettings.UltraLiteMode || !_appSettings.EnableImageGenerationTool ? "" : _appSettings.DefaultImageModelPath,
                     default_omni_model_path = _appSettings.UltraLiteMode ? "" : _appSettings.DefaultOmniModelPath,
                     keep_chat_model_loaded_for_omni = !_appSettings.UltraLiteMode && _appSettings.KeepChatModelLoadedForOmni,
                     use_disk_for_image_memory = !_appSettings.UltraLiteMode && _appSettings.UseDiskForImageMemory,
@@ -2345,6 +2802,11 @@ namespace LocalAIApp
 
         private void OnConversationSelected(object sender, string filename)
         {
+            if (_isVoiceRecording || _isTranscribingVoice)
+            {
+                _chatPanel.AddSystemMessage("Attendez la fin de la transcription vocale avant de changer de conversation.", MessageType.Info);
+                return;
+            }
             if (_pendingSpeechMessages.Count > 0)
             {
                 _chatPanel.AddSystemMessage("Attendez la fin de la génération vocale avant d’ouvrir une autre conversation.", MessageType.Info);
@@ -2365,6 +2827,21 @@ namespace LocalAIApp
 
         private void OnNewConversation(object sender, EventArgs e)
         {
+            StartNewConversation(voiceMode: false);
+        }
+
+        private void OnNewVoiceConversation(object sender, EventArgs e)
+        {
+            StartNewConversation(voiceMode: true);
+        }
+
+        private void StartNewConversation(bool voiceMode)
+        {
+            if (_isVoiceRecording || _isTranscribingVoice)
+            {
+                _chatPanel.AddSystemMessage("Attendez la fin de la transcription vocale avant de créer une conversation.", MessageType.Info);
+                return;
+            }
             if (_pendingSpeechMessages.Count > 0)
             {
                 _chatPanel.AddSystemMessage("Attendez la fin de la génération vocale avant de créer une autre conversation.", MessageType.Info);
@@ -2379,11 +2856,22 @@ namespace LocalAIApp
                 SaveConversation();
             CancelMessageEdit(restoreDraft: true);
             _currentConversation.Clear();
+            _currentConversationIsVoice = voiceMode;
             ResetCurrentConversationTitle();
             _currentConversationFile = CreateNewConversationPath();
             _chatPanel.Clear();
-            _statusBar.SetStatus("Nouvelle conversation", StatusType.Info);
+            ApplyVoiceConversationMode();
+            _statusBar.SetStatus(voiceMode ? "Nouvelle discussion vocale" : "Nouvelle conversation", StatusType.Info);
             _sidebarPanel.SelectConversation(null);
+        }
+
+        private void ApplyVoiceConversationMode()
+        {
+            var inputModelPath = (_appSettings.VoiceInputModelPath ?? "").Trim();
+            var microphoneAvailable = _currentConversationIsVoice &&
+                inputModelPath.Length > 0 && File.Exists(inputModelPath);
+            _inputPanel.SetVoiceMode(_currentConversationIsVoice, microphoneAvailable);
+            _chatPanel.SetVoiceConversationMode(_currentConversationIsVoice);
         }
 
         private void OnDeleteConversation(object sender, string filename)
@@ -2398,9 +2886,11 @@ namespace LocalAIApp
                     {
                         CancelMessageEdit(restoreDraft: true);
                         _currentConversation.Clear();
+                        _currentConversationIsVoice = false;
                         ResetCurrentConversationTitle();
                         _currentConversationFile = CreateNewConversationPath();
                         _chatPanel.Clear();
+                        ApplyVoiceConversationMode();
                         _sidebarPanel.SelectConversation(null);
                     }
                     LoadConversationList();
@@ -2441,17 +2931,24 @@ namespace LocalAIApp
 
         private void OnSettings(object sender, EventArgs e)
         {
+            if (_isVoiceRecording || _isTranscribingVoice)
+            {
+                _chatPanel.AddSystemMessage("Terminez ou annulez l’enregistrement vocal avant d’ouvrir les paramètres.", MessageType.Info);
+                return;
+            }
             using (var settingsForm = new SettingsForm(_appSettings, _llamaCppVoices))
             {
                 if (settingsForm.ShowDialog(this) == DialogResult.OK)
                 {
                     var themeChanged = _appSettings.DarkMode != settingsForm.Settings.DarkMode;
-                    var searchModeChanged =
-                        _appSettings.SearchAllDrivesForModels != settingsForm.Settings.SearchAllDrivesForModels ||
-                        !string.Equals(_appSettings.DefaultTextModelPath, settingsForm.Settings.DefaultTextModelPath, StringComparison.OrdinalIgnoreCase);
+                    var searchModeChanged = !string.Equals(
+                        _appSettings.DefaultTextModelPath,
+                        settingsForm.Settings.DefaultTextModelPath,
+                        StringComparison.OrdinalIgnoreCase);
                     _appSettings = settingsForm.Settings;
                     _inputPanel.SetGoalModeEnabled(!_appSettings.UltraLiteMode);
                     _inputPanel.SetShowGenerationSpeed(_appSettings.ShowGenerationSpeed);
+                    ApplyVoiceConversationMode();
                     SaveAppSettings();
                     if (themeChanged)
                     {
@@ -2859,14 +3356,17 @@ namespace LocalAIApp
         private string BuildToolComparisonRequest(LocalModelInfo model, string prompt)
         {
             var history = new JArray();
-            if (!_appSettings.UltraLiteMode && !string.IsNullOrWhiteSpace(_appSettings.SystemPrompt))
+            var systemPrompt = _appSettings.UltraLiteMode ? "" : (_appSettings.SystemPrompt ?? "");
+            if (!_appSettings.UltraLiteMode && _appSettings.IncludeCurrentDateTime)
             {
-                history.Add(new JObject
-                {
-                    ["role"] = "system",
-                    ["content"] = _appSettings.SystemPrompt
-                });
+                var localNow = DateTimeOffset.Now;
+                var currentTimeInstruction = $"Date et heure locales actuelles : {localNow:yyyy-MM-dd HH:mm:ss} ({TimeZoneInfo.Local.Id}).";
+                systemPrompt = string.IsNullOrWhiteSpace(systemPrompt)
+                    ? currentTimeInstruction
+                    : systemPrompt.TrimEnd() + "\n\n" + currentTimeInstruction;
             }
+            if (!string.IsNullOrWhiteSpace(systemPrompt))
+                history.Add(new JObject { ["role"] = "system", ["content"] = systemPrompt });
 
             var stopSequences = (_appSettings.StopSequences ?? "")
                 .Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.RemoveEmptyEntries)
@@ -3253,7 +3753,8 @@ namespace LocalAIApp
                     CreatedAt = DateTime.Now,
                     UpdatedAt = DateTime.Now,
                     Title = title,
-                    TitleGenerated = _currentConversationTitleGenerated
+                    TitleGenerated = _currentConversationTitleGenerated,
+                    IsVoiceConversation = _currentConversationIsVoice
                 };
 
                 var json = JsonConvert.SerializeObject(data, Formatting.Indented);
@@ -3551,6 +4052,7 @@ namespace LocalAIApp
                 {
                     ResetCurrentConversationTitle();
                     _currentConversation = data.Messages ?? new List<Message>();
+                    _currentConversationIsVoice = data.IsVoiceConversation;
                     _currentConversationTitle = !string.IsNullOrWhiteSpace(data.Title)
                         ? data.Title
                         : Path.GetFileNameWithoutExtension(file).Replace("conversation_", "");
@@ -3562,6 +4064,7 @@ namespace LocalAIApp
                         _selectedModelPath = data.ModelPath;
                         var modelName = GetModelDisplayName(data.ModelPath);
                         _selectedModelName = modelName;
+                        _statusBar.SetModel(modelName);
                         _inputPanel.SetModelSelected(true, modelName);
                         _chatPanel.SetModelName(modelName);
                         RequestModelCapabilities(data.ModelPath);
@@ -3569,11 +4072,13 @@ namespace LocalAIApp
                     else
                     {
                         _chatPanel.SetModelName(_selectedModelName);
+                        _statusBar.SetModel(string.IsNullOrWhiteSpace(_selectedModelName) ? "Aucun modèle" : _selectedModelName);
                     }
                     _currentConversationFile = file;
                     _chatPanel.SetConversationTitle(_currentConversationTitle);
 
                     _chatPanel.RenderMessages(_currentConversation);
+                    ApplyVoiceConversationMode();
                     _sidebarPanel.SelectConversation(Path.GetFileName(file));
                 }
             }
@@ -3603,6 +4108,7 @@ namespace LocalAIApp
                 _pendingUpdatePackagePath = null;
             }
 
+            _isClosing = true;
             SaveConversation();
             Application.RemoveMessageFilter(this);
             var activeModelScan = System.Threading.Interlocked.Exchange(ref _modelsScanCancellation, null);
@@ -3610,13 +4116,43 @@ namespace LocalAIApp
             _generationWatchdog?.Dispose();
             _streamRenderTimer.Stop();
             _streamRenderTimer.Dispose();
+            _voiceRecordingTimer.Stop();
+            _voiceRecordingTimer.Dispose();
+            ShutdownVoiceRecording();
+            StopVoiceAudio();
             if (_pythonProcess != null && !_pythonProcess.HasExited)
             {
                 try { _pythonProcess.Kill(entireProcessTree: true); }
                 catch { }
             }
+            DeleteVoiceTranscriptionAudio();
             _subagentActivityForm?.CloseForApplicationExit();
             base.OnFormClosing(e);
+        }
+
+        private void ShutdownVoiceRecording()
+        {
+            WaveInEvent? recorder;
+            WaveFileWriter? writer;
+            string path;
+            lock (_voiceRecordingLock)
+            {
+                recorder = _voiceRecorder;
+                writer = _voiceRecordingWriter;
+                path = _voiceRecordingPath;
+                _voiceRecorder = null;
+                _voiceRecordingWriter = null;
+                _voiceRecordingPath = "";
+                _isVoiceRecording = false;
+                _discardVoiceRecording = true;
+            }
+            try { recorder?.StopRecording(); } catch { }
+            try { writer?.Dispose(); } catch { }
+            try { recorder?.Dispose(); } catch { }
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                try { File.Delete(path); } catch { }
+            }
         }
 
         private void GenerationWatchdogCallback(object state)
@@ -3716,7 +4252,12 @@ namespace LocalAIApp
         public string DefaultImageModelPath { get; set; } = "";
         public string DefaultOmniModelPath { get; set; } = "";
         public string LlamaCppVoice { get; set; } = "";
+        public string VoiceInputModelPath { get; set; } = "";
+        public string VoiceOutputModelPath { get; set; } = "";
         public bool KeepChatModelLoadedForOmni { get; set; } = false;
+        public bool EnableConversationNaming { get; set; } = true;
+        public bool EnableImageGenerationTool { get; set; } = true;
+        public bool IncludeCurrentDateTime { get; set; } = false;
         public bool UseDedicatedConversationTitleModel { get; set; } = false;
         public string ConversationTitleModelPath { get; set; } = "";
         public bool UltraLiteMode { get; set; } = false;
@@ -3805,6 +4346,7 @@ namespace LocalAIApp
         public DateTime UpdatedAt { get; set; }
         public string Title { get; set; }
         public bool? TitleGenerated { get; set; }
+        public bool IsVoiceConversation { get; set; }
     }
 
     public class PythonMessage
@@ -3828,6 +4370,10 @@ namespace LocalAIApp
         public string ActivityKind { get; set; } = "";
         public bool Cancelled { get; set; }
         public string Error { get; set; }
+        [JsonProperty("prompt_tokens")]
+        public int? PromptTokens { get; set; }
+        [JsonProperty("completion_tokens")]
+        public int? CompletionTokens { get; set; }
         public JArray Recipes { get; set; }
         public JArray Files { get; set; }
         public JArray Errors { get; set; }
@@ -4354,8 +4900,13 @@ namespace LocalAIApp
         public event EventHandler? SendClicked;
         public event EventHandler? CancelClicked;
         public event EventHandler? MessageEditCancelled;
+        public event EventHandler? VoiceRecordClicked;
 
         private ModernTextBox _inputBox;
+        private Panel _voicePanel;
+        private Label _voiceStatusLabel;
+        private ModernButton _voiceRecordBtn;
+        private TableLayoutPanel _inputLayout;
         private ModernButton _sendBtn;
         private ModernButton _attachBtn;
         private ModernButton _cancelEditBtn;
@@ -4375,6 +4926,11 @@ namespace LocalAIApp
         private bool _isGenerating = false;
         private bool _isCancelling = false;
         private bool _isEditingMessage;
+        private bool _voiceMode;
+        private bool _microphoneConfigured;
+        private bool _voiceInputEnabled;
+        private bool _voiceRecording;
+        private bool _voiceProcessing;
         private bool? _supportsMultimodal;
         private bool _canAnalyzeImagesWithOmni;
 
@@ -4418,6 +4974,55 @@ namespace LocalAIApp
                 }
             };
             layout.Controls.Add(_inputBox, 0, 0);
+
+            _voicePanel = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Visible = false,
+                BackColor = ThemeColors.Surface,
+                Padding = new Padding(12, 8, 12, 4)
+            };
+            var voiceLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Color.Transparent,
+                CellBorderStyle = TableLayoutPanelCellBorderStyle.None
+            };
+            voiceLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            voiceLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42F));
+            _voiceStatusLabel = new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "Appuie sur le bouton pour parler.",
+                ForeColor = ThemeColors.TextSecondary,
+                Font = new Font("Segoe UI", 9.5f),
+                TextAlign = ContentAlignment.MiddleCenter,
+                AutoEllipsis = true
+            };
+            _voiceRecordBtn = new ModernButton
+            {
+                Text = "Commencer à parler",
+                Dock = DockStyle.Fill,
+                Margin = new Padding(100, 2, 100, 2),
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                BackColorNormal = ThemeColors.Primary,
+                BackColorHover = ThemeColors.PrimaryHover,
+                BackColorPressed = ThemeColors.PrimaryPressed
+            };
+            _voiceRecordBtn.Click += (_, _) =>
+            {
+                if (_isGenerating)
+                    CancelClicked?.Invoke(this, EventArgs.Empty);
+                else if (!_voiceProcessing)
+                    VoiceRecordClicked?.Invoke(this, EventArgs.Empty);
+            };
+            voiceLayout.Controls.Add(_voiceStatusLabel, 0, 0);
+            voiceLayout.Controls.Add(_voiceRecordBtn, 0, 1);
+            _voicePanel.Controls.Add(voiceLayout);
+            layout.Controls.Add(_voicePanel, 0, 0);
+            _inputLayout = layout;
 
             var footer = new TableLayoutPanel
             {
@@ -4620,6 +5225,57 @@ namespace LocalAIApp
         public string GetInputText() => _inputBox.Text.Trim();
         public List<ChatAttachment> GetAttachments() => _attachments.ToList();
 
+        public void SetInputText(string text)
+        {
+            _inputBox.Text = text ?? "";
+            _inputBox.SelectionStart = _inputBox.TextLength;
+        }
+
+        public void SetVoiceMode(bool enabled, bool microphoneAvailable)
+        {
+            _voiceMode = enabled;
+            _microphoneConfigured = microphoneAvailable;
+            UpdateVoiceModeLayout();
+            if (_voiceInputEnabled)
+            {
+                _voiceStatusLabel.Text = _voiceProcessing
+                    ? "Transcription en cours…"
+                    : "Appuie sur le bouton, parle, puis appuie de nouveau pour envoyer la transcription au modèle.";
+            }
+            UpdateInteractionState();
+        }
+
+        private void UpdateVoiceModeLayout()
+        {
+            _voiceInputEnabled = _voiceMode && _microphoneConfigured && !_isEditingMessage;
+            _inputBox.Visible = !_voiceInputEnabled;
+            _voicePanel.Visible = _voiceInputEnabled;
+            _attachmentsLabel.Visible = !_voiceInputEnabled;
+            _attachBtn.Visible = !_voiceInputEnabled;
+            _sendBtn.Visible = !_voiceInputEnabled;
+            if (!_voiceInputEnabled)
+                _cancelEditBtn.Visible = _isEditingMessage;
+            if (_inputLayout.RowStyles.Count > 1)
+                _inputLayout.RowStyles[1].Height = _voiceInputEnabled ? 62F : 94F;
+        }
+
+        public void SetVoiceRecording(bool recording, string? status = null)
+        {
+            _voiceRecording = recording;
+            _voiceProcessing = false;
+            if (!string.IsNullOrWhiteSpace(status))
+                _voiceStatusLabel.Text = status;
+            UpdateInteractionState();
+        }
+
+        public void SetVoiceProcessing(bool processing, string? status = null)
+        {
+            _voiceProcessing = processing;
+            if (!string.IsNullOrWhiteSpace(status))
+                _voiceStatusLabel.Text = status;
+            UpdateInteractionState();
+        }
+
         public void ClearInput()
         {
             _inputBox.Clear();
@@ -4643,6 +5299,7 @@ namespace LocalAIApp
                 _draftAttachmentsBeforeMessageEdit = _attachments.ToList();
             }
             _isEditingMessage = true;
+            UpdateVoiceModeLayout();
             _inputBox.Text = content ?? "";
             _attachments.Clear();
             _attachments.AddRange(attachments ?? Enumerable.Empty<ChatAttachment>());
@@ -4672,6 +5329,7 @@ namespace LocalAIApp
             _draftBeforeMessageEdit = "";
             _draftAttachmentsBeforeMessageEdit.Clear();
             _isEditingMessage = false;
+            UpdateVoiceModeLayout();
             UpdateAttachmentLabel();
             _cancelEditBtn.Visible = false;
             if (_sendBtn.Parent is TableLayoutPanel footer)
@@ -4815,6 +5473,13 @@ namespace LocalAIApp
                 (_supportsMultimodal != false || _canAnalyzeImagesWithOmni);
             _inputBox.Enabled = _ready && !_isGenerating;
             _sendBtn.Text = _isCancelling ? "Arrêt…" : _isGenerating ? "Annuler" : _isEditingMessage ? "Renvoyer" : "Envoyer";
+            _voiceRecordBtn.Enabled = _ready && _modelSelected && !_voiceProcessing &&
+                (!_isGenerating || _voiceRecording) && !_isCancelling;
+            _voiceRecordBtn.Text = _isCancelling ? "Arrêt…"
+                : _isGenerating ? "Annuler la génération"
+                : _voiceRecording ? "Terminer l’enregistrement"
+                : _voiceProcessing ? "Transcription en cours…"
+                : "Commencer à parler";
         }
 
         public void UpdateTheme()
@@ -4833,11 +5498,13 @@ namespace LocalAIApp
         public event EventHandler<string> ModelSelected;
         public event EventHandler<string> ConversationSelected;
         public event EventHandler NewConversationRequested;
+        public event EventHandler NewVoiceConversationRequested;
         public event EventHandler<string> DeleteConversationRequested;
 
         private TextBox _folderTextBox;
         private ModernButton _browseBtn;
         private ModernButton _newConvBtn;
+        private ModernButton _newVoiceConvBtn;
         private DoubleBufferedListBox _modelsListBox;
         private DoubleBufferedListBox _conversationsListBox;
         private Label _modelsTitle;
@@ -4861,7 +5528,7 @@ namespace LocalAIApp
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 6,
+                RowCount = 7,
                 BackColor = Color.Transparent,
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
@@ -4870,7 +5537,8 @@ namespace LocalAIApp
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 46F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 54F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
 
             // Folder selector
             var folderPanel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0, 8, 0, 8) };
@@ -5038,6 +5706,19 @@ namespace LocalAIApp
             };
             _newConvBtn.Click += (s, e) => NewConversationRequested?.Invoke(this, EventArgs.Empty);
             layout.Controls.Add(_newConvBtn, 0, 5);
+
+            _newVoiceConvBtn = new ModernButton
+            {
+                Text = "Nouvelle discussion vocale",
+                Dock = DockStyle.Fill,
+                Margin = new Padding(4),
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                BackColorNormal = ThemeColors.BorderLight,
+                BackColorHover = ThemeColors.Border,
+                BackColorPressed = ThemeColors.Border
+            };
+            _newVoiceConvBtn.Click += (_, _) => NewVoiceConversationRequested?.Invoke(this, EventArgs.Empty);
+            layout.Controls.Add(_newVoiceConvBtn, 0, 6);
 
             Controls.Add(layout);
         }
@@ -5578,7 +6259,7 @@ namespace LocalAIApp
 
             _modelLabel = new ToolStripStatusLabel
             {
-                Text = "Aucun modele",
+                Text = "Aucun modèle",
                 ForeColor = ThemeColors.TextMuted,
                 AutoSize = true
             };
@@ -5642,9 +6323,14 @@ namespace LocalAIApp
         private ModernTextBox _defaultTextModelPathTextBox = null!;
         private ModernTextBox _defaultImageModelPathTextBox = null!;
         private ModernTextBox _defaultOmniModelPathTextBox = null!;
+        private ModernTextBox _voiceInputModelPathTextBox = null!;
+        private ModernTextBox _voiceOutputModelPathTextBox = null!;
         private ComboBox _llamaCppVoiceComboBox = null!;
         private readonly List<string> _availableLlamaCppVoices;
         private CheckBox _keepChatModelLoadedForOmniCheckBox = null!;
+        private CheckBox _enableConversationNamingCheckBox = null!;
+        private CheckBox _enableImageGenerationToolCheckBox = null!;
+        private CheckBox _includeCurrentDateTimeCheckBox = null!;
         private CheckBox _useDedicatedConversationTitleModelCheckBox = null!;
         private ModernTextBox _conversationTitleModelPathTextBox = null!;
         private Control _conversationTitleModelPicker = null!;
@@ -5654,7 +6340,6 @@ namespace LocalAIApp
         private CheckBox _forumEnabledCheckBox = null!;
         private CheckBox _subagentsEnabledCheckBox = null!;
         private CheckBox _autoUpdateCheckBox = null!;
-        private CheckBox _searchAllModelDrivesCheckBox = null!;
         private CheckBox _darkModeCheckBox = null!;
         private CheckBox _showGenerationSpeedCheckBox = null!;
         private CheckBox _ssdModelMemoryCheckBox = null!;
@@ -5697,11 +6382,15 @@ namespace LocalAIApp
                 DefaultImageModelPath = currentSettings.DefaultImageModelPath ?? "",
                 DefaultOmniModelPath = currentSettings.DefaultOmniModelPath ?? "",
                 LlamaCppVoice = currentSettings.LlamaCppVoice ?? "",
+                VoiceInputModelPath = currentSettings.VoiceInputModelPath ?? "",
+                VoiceOutputModelPath = currentSettings.VoiceOutputModelPath ?? "",
                 KeepChatModelLoadedForOmni = currentSettings.KeepChatModelLoadedForOmni,
+                EnableConversationNaming = currentSettings.EnableConversationNaming,
+                EnableImageGenerationTool = currentSettings.EnableImageGenerationTool,
+                IncludeCurrentDateTime = currentSettings.IncludeCurrentDateTime,
                 UseDedicatedConversationTitleModel = currentSettings.UseDedicatedConversationTitleModel,
                 ConversationTitleModelPath = currentSettings.ConversationTitleModelPath ?? "",
                 UltraLiteMode = currentSettings.UltraLiteMode,
-                SearchAllDrivesForModels = currentSettings.SearchAllDrivesForModels,
                 EnableWebAccess = currentSettings.EnableWebAccess,
                 EnableCodeExecution = currentSettings.EnableCodeExecution,
                 EnableSystemCommands = currentSettings.EnableSystemCommands,
@@ -5813,6 +6502,21 @@ namespace LocalAIApp
                 editorBelowTitle: true,
                 height: 112));
 
+            _enableConversationNamingCheckBox = new CheckBox
+            {
+                Text = "Générer automatiquement un titre",
+                AutoSize = true,
+                ForeColor = ThemeColors.TextPrimary,
+                BackColor = ThemeColors.Surface,
+                FlatStyle = FlatStyle.Flat
+            };
+            content.Controls.Add(CreateSettingCard(
+                "Nommage automatique des conversations",
+                "Quand cette option est coupée, la conversation garde son titre de départ et aucun appel de génération de nom n’est envoyé.",
+                _enableConversationNamingCheckBox,
+                editorBelowTitle: true,
+                height: 108));
+
             _useDedicatedConversationTitleModelCheckBox = new CheckBox
             {
                 Text = "Activer le modèle dédié",
@@ -5849,6 +6553,21 @@ namespace LocalAIApp
                 editorBelowTitle: true,
                 height: 112));
 
+            _enableImageGenerationToolCheckBox = new CheckBox
+            {
+                Text = "Autoriser les modèles de texte à générer des images",
+                AutoSize = true,
+                ForeColor = ThemeColors.TextPrimary,
+                BackColor = ThemeColors.Surface,
+                FlatStyle = FlatStyle.Flat
+            };
+            content.Controls.Add(CreateSettingCard(
+                "Outil de génération d’images pour les LLM",
+                "Expose l’outil generate_image aux modèles de texte si un modèle d’image par défaut est configuré. Cela ne désactive pas la fenêtre de génération manuelle.",
+                _enableImageGenerationToolCheckBox,
+                editorBelowTitle: true,
+                height: 108));
+
             _defaultOmniModelPathTextBox = CreateModelPathTextBox();
             content.Controls.Add(CreateSettingCard(
                 "Modèle Omni pour analyser les images",
@@ -5872,6 +6591,23 @@ namespace LocalAIApp
                 editorBelowTitle: true,
                 height: 104));
 
+            AddSection(content, "DISCUSSION VOCALE");
+            _voiceInputModelPathTextBox = CreateModelPathTextBox();
+            content.Controls.Add(CreateSettingCard(
+                "Modèle d’entrée vocal (transcription)",
+                "GGUF llama.cpp compatible avec l’entrée audio; certains modèles exigent leur fichier mmproj à côté du GGUF. Tous les GGUF ne savent pas transcrire. Laisse vide pour écrire au clavier. Le modèle de réponse reste celui choisi dans la liste.",
+                CreateModelPathPicker(_voiceInputModelPathTextBox, BrowseVoiceInputModel),
+                editorBelowTitle: true,
+                height: 128));
+
+            _voiceOutputModelPathTextBox = CreateModelPathTextBox();
+            content.Controls.Add(CreateSettingCard(
+                "Modèle de sortie vocal (synthèse)",
+                "GGUF llama.cpp compatible avec la synthèse vocale; certains modèles exigent leur fichier mmproj à côté du GGUF. En discussion vocale, la réponse est lue automatiquement. Laisse vide pour utiliser la voix Windows avec le bouton Lire la transcription.",
+                CreateModelPathPicker(_voiceOutputModelPathTextBox, BrowseVoiceOutputModel),
+                editorBelowTitle: true,
+                height: 128));
+
             AddSection(content, "VOIX DE LLAMA.CPP");
             _llamaCppVoiceComboBox = new ComboBox
             {
@@ -5886,22 +6622,8 @@ namespace LocalAIApp
                 _llamaCppVoiceComboBox.Items.Add(voice);
             content.Controls.Add(CreateSettingCard(
                 "Voix de lecture des réponses",
-                "Choisis une voix déclarée par llama-server. Les voix disponibles sont récupérées quand un modèle compatible est chargé. Laisse la voix par défaut pour utiliser celle du modèle. Le bouton de lecture apparaît sous les réponses seulement si le modèle actif produit de l’audio.",
+                "Choisis une voix déclarée par le modèle llama.cpp actuellement chargé. Les discussions vocales avec un modèle de sortie dédié utilisent la voix par défaut de ce modèle.",
                 _llamaCppVoiceComboBox));
-
-            AddSection(content, "RECHERCHE DES MODÈLES");
-            _searchAllModelDrivesCheckBox = new CheckBox
-            {
-                Text = "Recherche complète",
-                AutoSize = true,
-                ForeColor = ThemeColors.TextPrimary,
-                BackColor = ThemeColors.Surface,
-                FlatStyle = FlatStyle.Flat
-            };
-            content.Controls.Add(CreateSettingCard(
-                "Parcourir tous les lecteurs au démarrage",
-                "Désactivé par défaut : le scan rapide consulte le dossier choisi ainsi que les emplacements courants de LM Studio, Jan, GPT4All et d'autres outils. Active cette option pour lancer tout de suite puis au démarrage une recherche depuis la racine des lecteurs fixes; cela peut prendre plusieurs minutes. Le scan s'effectue en arrière-plan et peut être annulé dans Fichier.",
-                _searchAllModelDrivesCheckBox));
 
             AddSection(content, "MISES À JOUR");
             _autoUpdateCheckBox = new CheckBox
@@ -5945,6 +6667,21 @@ namespace LocalAIApp
                 _conversationTitlePromptTextBox,
                 editorBelowTitle: true,
                 height: 148));
+
+            _includeCurrentDateTimeCheckBox = new CheckBox
+            {
+                Text = "Inclure la date et l’heure locales dans chaque requête",
+                AutoSize = true,
+                ForeColor = ThemeColors.TextPrimary,
+                BackColor = ThemeColors.Surface,
+                FlatStyle = FlatStyle.Flat
+            };
+            content.Controls.Add(CreateSettingCard(
+                "Date et heure transmises au modèle",
+                "Ajoute la date et l’heure locales actualisées au début de chaque requête. Cela utilise quelques tokens de contexte.",
+                _includeCurrentDateTimeCheckBox,
+                editorBelowTitle: true,
+                height: 108));
 
             _systemPromptTextBox = new ModernTextBox
             {
@@ -6431,6 +7168,32 @@ namespace LocalAIApp
                 _defaultTextModelPathTextBox.Text = dialog.FileName;
         }
 
+        private void BrowseVoiceInputModel(object? sender, EventArgs e)
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Title = "Choisir le modèle GGUF de transcription vocale",
+                Filter = "Modèles GGUF (*.gguf)|*.gguf|Tous les fichiers (*.*)|*.*",
+                CheckFileExists = true,
+                FileName = File.Exists(_voiceInputModelPathTextBox.Text) ? _voiceInputModelPathTextBox.Text : ""
+            };
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+                _voiceInputModelPathTextBox.Text = dialog.FileName;
+        }
+
+        private void BrowseVoiceOutputModel(object? sender, EventArgs e)
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Title = "Choisir le modèle GGUF de synthèse vocale",
+                Filter = "Modèles GGUF (*.gguf)|*.gguf|Tous les fichiers (*.*)|*.*",
+                CheckFileExists = true,
+                FileName = File.Exists(_voiceOutputModelPathTextBox.Text) ? _voiceOutputModelPathTextBox.Text : ""
+            };
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+                _voiceOutputModelPathTextBox.Text = dialog.FileName;
+        }
+
         private void BrowseConversationTitleModel(object? sender, EventArgs e)
         {
             using var dialog = new OpenFileDialog
@@ -6479,11 +7242,16 @@ namespace LocalAIApp
         private void LoadSettings()
         {
             _ultraLiteModeCheckBox.Checked = Settings.UltraLiteMode;
+            _enableConversationNamingCheckBox.Checked = Settings.EnableConversationNaming;
+            _enableImageGenerationToolCheckBox.Checked = Settings.EnableImageGenerationTool;
+            _includeCurrentDateTimeCheckBox.Checked = Settings.IncludeCurrentDateTime;
             _conversationTitlePromptTextBox.Text = Settings.ConversationTitlePrompt ?? AppSettings.DefaultConversationTitlePrompt;
             _systemPromptTextBox.Text = Settings.SystemPrompt ?? "";
             _defaultTextModelPathTextBox.Text = Settings.DefaultTextModelPath ?? "";
             _defaultImageModelPathTextBox.Text = Settings.DefaultImageModelPath ?? "";
             _defaultOmniModelPathTextBox.Text = Settings.DefaultOmniModelPath ?? "";
+            _voiceInputModelPathTextBox.Text = Settings.VoiceInputModelPath ?? "";
+            _voiceOutputModelPathTextBox.Text = Settings.VoiceOutputModelPath ?? "";
             var configuredVoice = (Settings.LlamaCppVoice ?? "").Trim();
             if (configuredVoice.Length > 0 && !_llamaCppVoiceComboBox.Items.Contains(configuredVoice))
                 _llamaCppVoiceComboBox.Items.Add(configuredVoice);
@@ -6494,7 +7262,6 @@ namespace LocalAIApp
             _useDedicatedConversationTitleModelCheckBox.Checked = Settings.UseDedicatedConversationTitleModel;
             _conversationTitleModelPathTextBox.Text = Settings.ConversationTitleModelPath ?? "";
             _conversationTitleModelPicker.Enabled = Settings.UseDedicatedConversationTitleModel;
-            _searchAllModelDrivesCheckBox.Checked = Settings.SearchAllDrivesForModels;
             _webAccessCheckBox.Checked = Settings.EnableWebAccess;
             _codeExecutionCheckBox.Checked = Settings.EnableCodeExecution;
             _systemCommandCheckBox.Checked = Settings.EnableSystemCommands;
@@ -6533,11 +7300,16 @@ namespace LocalAIApp
         private void SaveSettings()
         {
             Settings.UltraLiteMode = _ultraLiteModeCheckBox.Checked;
+            Settings.EnableConversationNaming = _enableConversationNamingCheckBox.Checked;
+            Settings.EnableImageGenerationTool = _enableImageGenerationToolCheckBox.Checked;
+            Settings.IncludeCurrentDateTime = _includeCurrentDateTimeCheckBox.Checked;
             Settings.ConversationTitlePrompt = _conversationTitlePromptTextBox.Text;
             Settings.SystemPrompt = _systemPromptTextBox.Text;
             Settings.DefaultTextModelPath = _defaultTextModelPathTextBox.Text.Trim();
             Settings.DefaultImageModelPath = _defaultImageModelPathTextBox.Text.Trim();
             Settings.DefaultOmniModelPath = _defaultOmniModelPathTextBox.Text.Trim();
+            Settings.VoiceInputModelPath = _voiceInputModelPathTextBox.Text.Trim();
+            Settings.VoiceOutputModelPath = _voiceOutputModelPathTextBox.Text.Trim();
             Settings.LlamaCppVoice = string.Equals(
                 _llamaCppVoiceComboBox.SelectedItem?.ToString(),
                 "Voix par défaut du modèle",
@@ -6547,7 +7319,6 @@ namespace LocalAIApp
             Settings.KeepChatModelLoadedForOmni = _keepChatModelLoadedForOmniCheckBox.Checked;
             Settings.UseDedicatedConversationTitleModel = _useDedicatedConversationTitleModelCheckBox.Checked;
             Settings.ConversationTitleModelPath = _conversationTitleModelPathTextBox.Text.Trim();
-            Settings.SearchAllDrivesForModels = _searchAllModelDrivesCheckBox.Checked;
             Settings.EnableWebAccess = _webAccessCheckBox.Checked;
             Settings.EnableCodeExecution = _codeExecutionCheckBox.Checked;
             Settings.EnableSystemCommands = _systemCommandCheckBox.Checked;
@@ -6611,6 +7382,5 @@ namespace LocalAIApp
         }
     }
 }
-
 
 

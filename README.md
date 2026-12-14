@@ -15,11 +15,12 @@ Application Windows WinForms (.NET 10) pour exécuter des modèles GGUF avec lla
 - Annulation d'une génération depuis le bouton **Annuler**
 - Conversations sauvegardées dans `%APPDATA%\LocalIARunner\Conversations`
 - Détection rapide des GGUF dans le dossier choisi, LM Studio, Jan, GPT4All et d'autres emplacements locaux courants
-- Recherche complète facultative des modèles GGUF depuis la racine de tous les lecteurs fixes
+- Recherche complète des modèles GGUF depuis les racines des lecteurs, uniquement sur demande dans le menu Fichier
 - Mise à jour automatique depuis la dernière release GitHub, avec vérification SHA-256
-- Interface de conversation modernisée avec mise en forme Markdown, liens cliquables et réflexion repliable
+- Interface de conversation avec tableaux Markdown, gras/italique combinés, blocs de code copiables même avant la fermeture du bloc et réflexion repliable
 - Mode de comparaison qui génère deux réponses indépendantes et les affiche côte à côte
 - Blocs de code avec commandes intégrées pour copier ou enregistrer les scripts
+- Indicateur de génération qui distingue réflexion, réponse et outil actif, avec le nombre de tokens de contexte restants après la réponse
 
 ## Installation
 
@@ -60,7 +61,11 @@ Pour développer et lancer directement depuis les sources, compiler `WinFormsApp
 
 Pour lire une réponse à voix haute, charge un modèle llama.cpp qui déclare la sortie audio et possède les composants multimodaux requis, puis clique sur **Lire à voix haute** sous une réponse. La liste des voix du modèle apparaît dans **Outils / Paramètres / Voix de llama.cpp** après le chargement. La voix par défaut laisse le modèle choisir; les modèles qui ne produisent que du texte n'affichent pas le bouton. L'audio WAV généré est ajouté à la réponse et sauvegardé avec la conversation. llama.cpp gère notamment les modèles TTS Qwen3-TTS, Pocket TTS, LFM3-Audio et Kokoro; la compatibilité dépend de la version du moteur et des fichiers du modèle.
 
-Pour les modèles de texte et multimodaux, le scan rapide consulte le dossier choisi et les emplacements habituels de LM Studio (`%USERPROFILE%\.lmstudio\models`), Jan, GPT4All, text-generation-webui et Pinokio. **Fichier > Rechercher les modèles (rapide)** relance ce scan ciblé. **Fichier > Rechercher les modèles sur tout le PC** parcourt les lecteurs locaux fixes et amovibles depuis leur racine; la recherche continue en arrière-plan et peut être arrêtée depuis **Fichier > Annuler la recherche des modèles**. Dans les paramètres, **Parcourir tous les lecteurs au démarrage** active ce mode complet aussi au démarrage et lors de l'actualisation. Il est désactivé par défaut. Les lecteurs réseau, les dossiers auxquels Windows refuse l'accès et les liens de jonction sont ignorés. Seuls les fichiers GGUF compatibles avec le chargement local sont répertoriés; aucun fichier n'est déplacé ni copié.
+Pour une conversation vocale, clique sur **Nouvelle discussion vocale** dans la liste des conversations. Dans **Outils / Paramètres / Discussion vocale**, tu peux choisir un GGUF llama.cpp compatible avec l'entrée audio pour transcrire le microphone et, séparément, un GGUF compatible avec la sortie audio pour parler les réponses. Certains modèles ont besoin de leur fichier `mmproj` correspondant dans le même dossier; llama.cpp le charge automatiquement quand il trouve une correspondance. Tous les GGUF ne prennent pas en charge l'audio. Après avoir choisi un modèle d'entrée, le champ de texte est remplacé par le bouton d'enregistrement : clique une fois pour parler, une seconde fois pour terminer. La transcription est envoyée comme message au modèle de texte sélectionné dans la liste de gauche, et sa réponse s'affiche normalement en streaming. Les modèles de transcription, de chat et de synthèse sont chargés l'un après l'autre pour limiter la mémoire utilisée. Le réglage de sortie est facultatif : la réponse reste écrite, et **Lire la transcription** sous chaque réponse utilise la voix Windows. Ce bouton reste présent dans toutes les discussions vocales et l'audio généré est joint à la réponse et conservé avec la conversation. Si aucun modèle d'entrée n'est défini, une discussion vocale conserve le clavier; son bouton de lecture reste disponible.
+
+Pour les modèles de texte et multimodaux, le scan rapide consulte le dossier choisi et les emplacements habituels de LM Studio (`%USERPROFILE%\.lmstudio\models`), Jan, GPT4All, text-generation-webui et Pinokio. **Fichier > Rechercher les modèles (rapide)** relance ce scan ciblé. **Fichier > Rechercher les modèles sur tout le PC** parcourt les lecteurs locaux fixes et amovibles depuis leur racine uniquement sur demande; la recherche continue en arrière-plan et peut être arrêtée depuis **Fichier > Annuler la recherche des modèles**. Aucun scan complet n'est lancé au démarrage ou lors de l'actualisation. Les lecteurs réseau, les dossiers auxquels Windows refuse l'accès et les liens de jonction sont ignorés. Seuls les fichiers GGUF compatibles avec le chargement local sont répertoriés; aucun fichier n'est déplacé ni copié.
+
+Dans les paramètres, le nommage automatique peut être coupé, l'outil de génération d'image des LLM peut être activé ou désactivé, et la date/heure locales peuvent être ajoutées à chaque requête. Le compteur de contexte affiche après une génération le nombre de tokens utilisés et le nombre restant dans la taille de contexte configurée.
 
 Les modèles d'images (`.safetensors`, `.gguf`, `.sft`, `.ckpt`, `.pt`, `.pth` et `.bin`) sont recherchés dans les catégories reconnues par stable-diffusion.cpp, comme `checkpoints`, `diffusion_models`, `text_encoders` et `vae`, y compris dans leurs sous-dossiers. Les fichiers de modèle posés directement à la racine d'un dossier sélectionné sont aussi détectés sans être déplacés ni copiés. L'application affiche le chemin relatif et sélectionne automatiquement un profil de la même famille que le checkpoint. Pour les fichiers à la racine, son petit catalogue de liens durs est placé dans `.localia-image-model-catalog` à côté des modèles : les checkpoints restent à leur emplacement et ne sont pas copiés dans AppData. Les moteurs fournis sont placés à côté de l'application dans `stable-diffusion.cpp\windows-vulkan` et `stable-diffusion.cpp\windows-cpu`; les modèles et images restent dans les dossiers choisis par l'utilisateur. Pour les modèles GGUF multimodaux, place le fichier `.mmproj` à côté du GGUF principal : l'application le passe à `llama-server` automatiquement lorsqu'il est le seul projecteur du dossier, ou lorsqu'un seul correspond clairement au nom du modèle. Le fichier `.mmproj` reste auxiliaire et ne se sélectionne pas seul.
 
@@ -141,6 +146,5 @@ LocalAIApp/
   WinFormsApp/Installer/licenses/
   PythonBackend/ai_backend.py
 ```
-
 
 
