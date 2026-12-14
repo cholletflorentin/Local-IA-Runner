@@ -3403,6 +3403,176 @@ class LlamaCppBackend:
         except Exception:
             pass
 
+    def _post_server_json(self, endpoint, payload):
+        connection = self._new_request_connection()
+        try:
+            connection.request(
+                "POST",
+                endpoint,
+                body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"}
+            )
+            response = connection.getresponse()
+            response_text = response.read().decode("utf-8", errors="replace")
+            if response.status != 200:
+                raise RuntimeError(response_text or f"llama-server HTTP {response.status}")
+            return json.loads(response_text)
+        finally:
+            self._clear_request_connection(connection)
+
+    def _count_prompt_tokens(self, messages):
+        """Count the formatted chat prompt without running model inference."""
+        try:
+            templated = self._post_server_json("/apply-template", {"messages": messages})
+            prompt = templated.get("prompt") if isinstance(templated, dict) else None
+            if not isinstance(prompt, str):
+                return None
+            tokenized = self._post_server_json("/tokenize", {
+                "content": prompt,
+                "add_special": False,
+                "parse_special": True
+            })
+            tokens = tokenized.get("tokens") if isinstance(tokenized, dict) else None
+            return len(tokens) if isinstance(tokens, list) else None
+        except (OSError, RuntimeError, ValueError, TypeError, json.JSONDecodeError):
+            # These endpoints are optional on older llama-server builds. The
+            # normal completion still reports exact usage when streaming ends.
+            return None
+
+    def _send_context_usage(self, messages):
+        prompt_tokens = self._count_prompt_tokens(messages)
+        if prompt_tokens is None:
+            return
+        context_size = max(0, int(getattr(self, "_gen_params", {}).get("context_size", 0)))
+        self.send({
+            "type": "context_usage",
+            "prompt_tokens": prompt_tokens,
+            "context_size": context_size
+        })
+
+    def _request_context_compaction_summary(self, source_text, output_tokens):
+        if self._cancel_requested.is_set():
+            raise InterruptedError("La compaction du contexte a été annulée.")
+        compact_instruction = (
+            "Résume sans rien inventer les faits utiles pour poursuivre: objectifs, décisions, préférences, "
+            "contraintes et questions ouvertes. Sois concis."
+        )
+        body = {
+            "model": "local-model",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": compact_instruction
+                },
+                {"role": "user", "content": source_text}
+            ],
+            "stream": False,
+            "max_tokens": max(48, int(output_tokens)),
+            "temperature": 0.1,
+            "top_p": 0.85
+        }
+        response = self._post_server_json("/v1/chat/completions", body)
+        choices = response.get("choices", []) if isinstance(response, dict) else []
+        message = choices[0].get("message", {}) if choices else {}
+        summary = self._api_text(message.get("content", "")).strip()
+        if not summary:
+            raise RuntimeError("Le modèle n'a pas renvoyé de résumé.")
+        return summary
+
+    def compact_context(self, model_path, source_messages, previous_summary, ngl=99,
+                        threads=None, context_size=4096, use_mmap=False, timeout=900):
+        """Build a compact, model-generated memory without deleting chat messages."""
+        old_timeout = self.max_generation_seconds
+        self.max_generation_seconds = max(30, int(timeout or 900))
+        try:
+            if self._cancel_requested.is_set():
+                raise InterruptedError("La compaction du contexte a été annulée.")
+            if not self.load_model(model_path, ngl=ngl, threads=threads,
+                                   context_size=context_size, use_mmap=use_mmap):
+                raise RuntimeError("Le modèle de cette conversation n'a pas pu être chargé.")
+
+            context_size = max(128, int(context_size))
+            output_tokens = max(16, min(384, context_size // 10))
+            fixed_prompt_budget = min(160, max(40, context_size // 3))
+            input_budget = context_size - output_tokens - fixed_prompt_budget
+            if input_budget < 32:
+                raise RuntimeError(
+                    "La fenêtre de contexte est trop petite pour compacter la conversation avec ce modèle. "
+                    "Augmente sa taille de contexte puis réessaie."
+                )
+            max_chunk_chars = max(80, input_budget * 2)
+
+            transcript = []
+            previous_summary = str(previous_summary or "").strip()
+            if previous_summary:
+                transcript.append("Résumé compacté précédent:\n" + previous_summary)
+            for item in source_messages or []:
+                if not isinstance(item, dict):
+                    continue
+                role = str(item.get("role", "")).strip().lower()
+                if role not in ("user", "assistant"):
+                    continue
+                content = str(item.get("content", "") or "")
+                content = re.sub(r"<think>.*?</think>", "", content, flags=re.IGNORECASE | re.DOTALL)
+                content = re.sub(r"<think>.*$", "", content, flags=re.IGNORECASE | re.DOTALL)
+                attachment_names = item.get("attachments") or []
+                if attachment_names:
+                    names = ", ".join(str(name) for name in attachment_names if str(name).strip())
+                    if names:
+                        content += "\n[Fichiers joints: " + names + "]"
+                content = content.strip()
+                if content:
+                    speaker = "Utilisateur" if role == "user" else "Assistant"
+                    transcript.append(f"{speaker}:\n{content}")
+
+            full_text = "\n\n".join(transcript).strip()
+            if not full_text:
+                raise RuntimeError("Il n'y a pas d'ancien contenu à compacter.")
+
+            chunks = [full_text[index:index + max_chunk_chars]
+                      for index in range(0, len(full_text), max_chunk_chars)]
+            summaries = []
+            for index, chunk in enumerate(chunks, start=1):
+                if self._cancel_requested.is_set():
+                    raise InterruptedError("La compaction du contexte a été annulée.")
+                self.send({
+                    "type": "context_compaction_progress",
+                    "content": f"Compaction du contexte: résumé du segment {index}/{len(chunks)}…"
+                })
+                summaries.append(self._request_context_compaction_summary(chunk, output_tokens))
+
+            # Reduce large sets of segment summaries in additional bounded passes.
+            while len("\n\n".join(summaries)) > max_chunk_chars:
+                reduced = []
+                group = []
+                group_length = 0
+                for summary in summaries:
+                    if group and group_length + len(summary) + 2 > max_chunk_chars:
+                        reduced.append(self._request_context_compaction_summary("\n\n".join(group), output_tokens))
+                        group = []
+                        group_length = 0
+                    group.append(summary)
+                    group_length += len(summary) + 2
+                if group:
+                    reduced.append(self._request_context_compaction_summary("\n\n".join(group), output_tokens))
+                if len(reduced) >= len(summaries):
+                    raise RuntimeError("Le résumé généré ne peut pas être réduit davantage dans cette fenêtre de contexte.")
+                summaries = reduced
+
+            self.send({
+                "type": "context_compaction_progress",
+                "content": "Finalisation du résumé de conversation…"
+            })
+            final_summary = self._request_context_compaction_summary("\n\n".join(summaries), output_tokens)
+            self.send({"type": "context_compaction_complete", "content": final_summary})
+        except InterruptedError as exception:
+            self.send({"type": "context_compaction_error", "content": str(exception), "cancelled": True})
+        except Exception as exception:
+            self.send({"type": "context_compaction_error", "content": str(exception), "cancelled": self._cancel_requested.is_set()})
+        finally:
+            self.max_generation_seconds = old_timeout
+            self.end_generation()
+
     def _chat_completion_request(self, messages, stream):
         params = getattr(self, "_gen_params", {})
         body = {
@@ -4603,6 +4773,8 @@ class LlamaCppBackend:
             output_buffer = ""
 
         try:
+            if not activity_id:
+                self._send_context_usage(messages)
             connection = self._new_request_connection()
             connection.request(
                 "POST",
@@ -6541,6 +6713,7 @@ class LlamaCppBackend:
                 cancelled = True
             else:
                 messages = self._build_messages(history, prompt, attachments)
+                self._send_context_usage(messages)
                 connection = self._new_request_connection()
                 connection.request(
                     "POST",
@@ -6748,6 +6921,34 @@ def main():
                                image_minimum_free_disk_gb, default_omni_model_path,
                                 keep_chat_model_loaded_for_omni, conversation_title_model_path),
                         daemon=False  # Non-daemon so we can wait
+                    )
+                    t.start()
+                    active_threads = [thread for thread in active_threads if thread.is_alive()]
+                    active_threads.append(t)
+                except Exception:
+                    backend.end_generation()
+                    raise
+
+            elif req_type == "compact_context":
+                if not backend.begin_generation():
+                    backend.send({
+                        "type": "context_compaction_error",
+                        "content": "Une génération est déjà en cours.",
+                        "cancelled": False
+                    })
+                    continue
+                try:
+                    t = threading.Thread(
+                        target=backend.compact_context,
+                        args=(request.get("model_path", ""),
+                              request.get("messages", []),
+                              request.get("previous_summary", ""),
+                              request.get("ngl", 99),
+                              request.get("threads"),
+                              request.get("context_size", 4096),
+                              request.get("use_mmap", False),
+                              request.get("timeout_seconds", 900)),
+                        daemon=False
                     )
                     t.start()
                     active_threads = [thread for thread in active_threads if thread.is_alive()]

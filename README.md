@@ -20,7 +20,8 @@ Application Windows WinForms (.NET 10) pour exécuter des modèles GGUF avec lla
 - Interface de conversation avec tableaux Markdown, gras/italique combinés, blocs de code copiables même avant la fermeture du bloc et réflexion repliable
 - Mode de comparaison qui génère deux réponses indépendantes et les affiche côte à côte
 - Blocs de code avec commandes intégrées pour copier ou enregistrer les scripts
-- Indicateur de génération qui distingue réflexion, réponse et outil actif, avec le nombre de tokens de contexte restants après la réponse
+- Indicateur de génération qui distingue réflexion, réponse et outil actif, avec les tokens de contexte utilisés et restants pendant la génération
+- Compaction du contexte par le modèle de la conversation depuis son menu contextuel; les anciens messages restent visibles mais sont remplacés par un résumé dans le contexte envoyé au modèle
 - Gestion des conversations : renommage, épinglage, groupes, changement de modèle et contexte personnalisé depuis le clic droit
 - Actions sur les messages : transfert d'une requête vers un autre modèle, création d'une branche et suppression avec les réponses associées
 

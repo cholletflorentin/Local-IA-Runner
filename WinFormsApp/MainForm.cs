@@ -78,6 +78,15 @@ namespace LocalAIApp
         private string _currentConversationGroup = "";
         private int? _currentConversationContextSizeOverride;
         private bool _preserveConversationOnModelChange;
+        private string _currentConversationSummary = "";
+        private int _currentConversationSummaryThroughMessageIndex;
+        private int? _currentConversationContextTokensUsed;
+        private int _currentConversationContextCapacity;
+        private int _contextPromptTokenCount = -1;
+        private int _contextCapacityTokenCount;
+        private long _contextSegmentGeneratedTokens;
+        private int _contextCompactionTargetThroughIndex;
+        private bool _isContextCompacting;
         private bool _conversationTitleRequestPending = false;
         private int? _editingMessageIndex;
         private readonly Dictionary<string, string> _pendingConversationTitleFiles = new(StringComparer.Ordinal);
@@ -197,6 +206,7 @@ namespace LocalAIApp
             _sidebarPanel.SetConversationGroupRequested += OnSetConversationGroup;
             _sidebarPanel.ChangeConversationModelRequested += OnChangeConversationModel;
             _sidebarPanel.SetConversationContextRequested += OnSetConversationContext;
+            _sidebarPanel.CompactConversationRequested += OnCompactConversationRequested;
             
             // Chat Area - Fill
             var chatContainer = new Panel { Dock = DockStyle.Fill, BackColor = ThemeColors.Background };
@@ -969,6 +979,7 @@ namespace LocalAIApp
                 if (_preserveConversationOnModelChange)
                 {
                     // A model change from the conversation menu keeps this chat's history.
+                    ClearCurrentConversationContextUsage();
                     SaveConversation();
                 }
                 else
@@ -1935,6 +1946,30 @@ namespace LocalAIApp
                             if (_toolComparisonGenerationStage == 0)
                                 _chatPanel.ClearThinkingPreview();
                             break;
+                        case "context_usage":
+                            if (msg.PromptTokens is int contextPromptTokens)
+                            {
+                                var contextCapacity = msg.ContextSize is > 0
+                                    ? msg.ContextSize.Value
+                                    : GetCurrentConversationContextSize();
+                                System.Threading.Interlocked.Exchange(ref _contextPromptTokenCount, contextPromptTokens);
+                                System.Threading.Interlocked.Exchange(ref _contextCapacityTokenCount, contextCapacity);
+                                System.Threading.Interlocked.Exchange(ref _contextSegmentGeneratedTokens, 0);
+                                _currentConversationContextTokensUsed = contextPromptTokens;
+                                _currentConversationContextCapacity = contextCapacity;
+                                _inputPanel.SetContextUsage(contextPromptTokens, contextCapacity);
+                            }
+                            break;
+                        case "context_compaction_progress":
+                            MarkGenerationProgress();
+                            _statusBar.SetStatus(msg.Content ?? "Compaction du contexte en cours…", StatusType.Info);
+                            break;
+                        case "context_compaction_complete":
+                            FinishContextCompaction(msg, succeeded: true);
+                            break;
+                        case "context_compaction_error":
+                            FinishContextCompaction(msg, succeeded: false);
+                            break;
                         case "stream_start":
                             System.Diagnostics.Debug.WriteLine($"[C# stream_start] Received");
                             MarkGenerationProgress();
@@ -1973,6 +2008,7 @@ namespace LocalAIApp
                                 streamError = _pendingBackendError;
                             }
                             _pendingBackendError = "";
+                            UpdateContextUsageFromStreamEnd(msg);
                             _generationWatchdog?.Dispose();
                             _streamRenderTimer.Stop();
                             try
@@ -2057,10 +2093,9 @@ namespace LocalAIApp
                                 }
                                 else
                                 {
-                                    if (msg.PromptTokens is int promptTokens && GetCurrentConversationContextSize() > 0)
+                                    if (_currentConversationContextTokensUsed is int contextUsed && GetCurrentConversationContextSize() > 0)
                                     {
                                         var contextSize = GetCurrentConversationContextSize();
-                                        var contextUsed = promptTokens + Math.Max(0, msg.CompletionTokens ?? 0);
                                         var remainingTokens = Math.Max(0, contextSize - contextUsed);
                                         _statusBar.SetStatus(
                                             $"Contexte : {contextUsed:N0} utilisés · {remainingTokens:N0} restants sur {contextSize:N0} tokens",
@@ -2266,6 +2301,8 @@ namespace LocalAIApp
         private void RecordGenerationToken()
         {
             MarkGenerationProgress();
+            if (System.Threading.Interlocked.CompareExchange(ref _contextPromptTokenCount, 0, 0) >= 0)
+                System.Threading.Interlocked.Increment(ref _contextSegmentGeneratedTokens);
             if (!_appSettings.ShowGenerationSpeed)
                 return;
 
@@ -2276,7 +2313,21 @@ namespace LocalAIApp
 
         private void UpdateGenerationSpeedIndicator()
         {
-            if (!_isGenerating || !_appSettings.ShowGenerationSpeed)
+            if (!_isGenerating)
+                return;
+
+            var contextPromptTokens = System.Threading.Interlocked.CompareExchange(ref _contextPromptTokenCount, 0, 0);
+            var contextCapacity = System.Threading.Interlocked.CompareExchange(ref _contextCapacityTokenCount, 0, 0);
+            if (contextPromptTokens >= 0 && contextCapacity > 0)
+            {
+                var generated = System.Threading.Interlocked.Read(ref _contextSegmentGeneratedTokens);
+                var used = (int)Math.Min(int.MaxValue, contextPromptTokens + Math.Max(0, generated));
+                _currentConversationContextTokensUsed = used;
+                _currentConversationContextCapacity = contextCapacity;
+                _inputPanel.SetContextUsage(used, contextCapacity);
+            }
+
+            if (!_appSettings.ShowGenerationSpeed)
                 return;
 
             var start = System.Threading.Interlocked.Read(ref _generationFirstTokenTimestamp);
@@ -2415,6 +2466,7 @@ namespace LocalAIApp
                     removeEnd++;
             }
             _currentConversation.RemoveRange(conversationIndex, removeEnd - conversationIndex);
+            ClearCurrentConversationSummary();
             if (_currentConversation.Count == 0)
             {
                 try { if (File.Exists(_currentConversationFile)) File.Delete(_currentConversationFile); } catch { }
@@ -2448,6 +2500,8 @@ namespace LocalAIApp
             var priorTitle = _currentConversationTitle;
             var group = _currentConversationGroup;
             var contextOverride = _currentConversationContextSizeOverride;
+            var compactedSummary = _currentConversationSummary;
+            var compactedThrough = _currentConversationSummaryThroughMessageIndex;
             var forkedMessages = _currentConversation.Take(conversationIndex + 1)
                 .Select(message => new Message
                 {
@@ -2467,6 +2521,16 @@ namespace LocalAIApp
             _currentConversationIsPinned = false;
             _currentConversationGroup = group;
             _currentConversationContextSizeOverride = contextOverride;
+            if (compactedThrough <= forkedMessages.Count)
+            {
+                _currentConversationSummary = compactedSummary;
+                _currentConversationSummaryThroughMessageIndex = compactedThrough;
+            }
+            else
+            {
+                ClearCurrentConversationSummary();
+            }
+            ClearCurrentConversationContextUsage();
             _currentConversationTitle = "Branche - " + (string.IsNullOrWhiteSpace(priorTitle) ? "Conversation" : priorTitle);
             _currentConversationTitleGenerated = true;
             _currentConversationFile = CreateNewConversationPath();
@@ -2609,6 +2673,7 @@ namespace LocalAIApp
                     return;
                 }
 
+                ClearCurrentConversationSummary();
                 _currentConversation[editIndex].Content = text;
                 _currentConversation[editIndex].Attachments = attachments;
                 _currentConversation[editIndex].Timestamp = DateTime.Now;
@@ -2650,6 +2715,10 @@ namespace LocalAIApp
             System.Threading.Interlocked.Exchange(ref _lastGenerationSpeedUpdateTimestamp, 0);
             System.Threading.Interlocked.Exchange(ref _generationPausedTimestamp, 0);
             System.Threading.Interlocked.Exchange(ref _generationPausedTicks, 0);
+            System.Threading.Interlocked.Exchange(ref _contextPromptTokenCount, -1);
+            System.Threading.Interlocked.Exchange(ref _contextCapacityTokenCount, 0);
+            System.Threading.Interlocked.Exchange(ref _contextSegmentGeneratedTokens, 0);
+            _inputPanel.SetContextUsage(null, 0);
             _generationLastProgressTime = DateTime.Now;
             _inputPanel.SetGenerating(true);
             UpdateComparisonControls();
@@ -2675,17 +2744,32 @@ namespace LocalAIApp
                         ? currentTimeInstruction
                         : systemPrompt.TrimEnd() + "\n\n" + currentTimeInstruction;
                 }
+                if (!_appSettings.UltraLiteMode && !string.IsNullOrWhiteSpace(_currentConversationSummary))
+                {
+                    var summaryInstruction = "Résumé compacté des échanges précédents de cette conversation. Utilise-le comme mémoire factuelle, puis donne la priorité aux messages récents :\n\n" +
+                        _currentConversationSummary.Trim();
+                    systemPrompt = string.IsNullOrWhiteSpace(systemPrompt)
+                        ? summaryInstruction
+                        : systemPrompt.TrimEnd() + "\n\n" + summaryInstruction;
+                }
                 if (!string.IsNullOrWhiteSpace(systemPrompt))
                     history.Add(new { role = "system", content = systemPrompt });
                 // Conversation titles are file/sidebar metadata, never chat messages or model history.
                 // The current message is also sent as `prompt`; do not include it twice in history.
+                var firstUnsummarizedMessage = Math.Clamp(
+                    _currentConversationSummaryThroughMessageIndex, 0, Math.Max(0, _currentConversation.Count - 1));
                 history.AddRange(_currentConversation
-                    .Take(Math.Max(0, _currentConversation.Count - 1))
+                    .Skip(firstUnsummarizedMessage)
+                    .Take(Math.Max(0, _currentConversation.Count - 1 - firstUnsummarizedMessage))
                     .Where(m => !m.IsComparisonSecondary)
-                    .Select(m => new
+                    .Select((m, index) => new
                     {
                         role = m.Role,
-                        content = m.Content,
+                        content = _appSettings.UltraLiteMode && index == 0 &&
+                                  !string.IsNullOrWhiteSpace(_currentConversationSummary)
+                            ? "Résumé compacté des échanges précédents :\n" + _currentConversationSummary.Trim() +
+                              "\n\nÉchanges récents :\n" + (m.Content ?? "")
+                            : m.Content,
                         attachments = (m.Attachments ?? new List<ChatAttachment>()).Select(attachment => new
                         {
                             kind = attachment.Kind,
@@ -3175,6 +3259,8 @@ namespace LocalAIApp
             var data = ReadConversationData(filename);
             if (data == null) return;
             data.ModelPath = modelPath;
+            data.ContextTokensUsed = null;
+            data.ContextTokenCapacity = 0;
             WriteConversationData(filename, data);
         }
 
@@ -3199,6 +3285,7 @@ namespace LocalAIApp
             if (IsCurrentConversationFile(filename))
             {
                 _currentConversationContextSizeOverride = contextSize;
+                ClearCurrentConversationContextUsage();
                 SaveConversation();
                 _statusBar.SetStatus(contextSize.HasValue
                     ? $"Contexte de cette conversation : {contextSize.Value:N0} tokens"
@@ -3207,8 +3294,144 @@ namespace LocalAIApp
             else
             {
                 data.ContextSizeOverride = contextSize;
+                data.ContextTokensUsed = null;
+                data.ContextTokenCapacity = 0;
                 WriteConversationData(filename, data);
             }
+        }
+
+        private void OnCompactConversationRequested(string filename)
+        {
+            if (_isGenerating || _imageGenerationActive || _isVoiceRecording || _isTranscribingVoice || _pendingSpeechMessages.Count > 0)
+            {
+                _chatPanel.AddSystemMessage("Termine ou annule l'activité en cours avant de compacter le contexte.", MessageType.Info);
+                return;
+            }
+
+            if (!IsCurrentConversationFile(filename))
+                OnConversationSelected(this, filename);
+            if (IsCurrentConversationFile(filename))
+                StartContextCompaction();
+        }
+
+        private void StartContextCompaction()
+        {
+            if (!_isPythonReady)
+            {
+                _chatPanel.AddSystemMessage("Le backend local n'est pas prêt pour compacter le contexte.", MessageType.Warning);
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(_selectedModelPath) || !File.Exists(_selectedModelPath))
+            {
+                _chatPanel.AddSystemMessage("Cette conversation n'a pas de modèle GGUF disponible.", MessageType.Warning);
+                return;
+            }
+
+            const int recentMessagesToKeep = 6;
+            var targetThroughIndex = Math.Max(0, _currentConversation.Count - recentMessagesToKeep);
+            var alreadyCompactedThrough = Math.Clamp(_currentConversationSummaryThroughMessageIndex, 0, targetThroughIndex);
+            var sourceMessages = _currentConversation
+                .Skip(alreadyCompactedThrough)
+                .Take(targetThroughIndex - alreadyCompactedThrough)
+                .Where(message => !message.IsComparisonSecondary &&
+                                  message.Role is "user" or "assistant")
+                .Select(message => new
+                {
+                    role = message.Role,
+                    content = message.Content ?? "",
+                    attachments = (message.Attachments ?? new List<ChatAttachment>())
+                        .Select(attachment => attachment.Name)
+                        .Where(name => !string.IsNullOrWhiteSpace(name))
+                        .ToArray()
+                })
+                .ToArray();
+
+            if (sourceMessages.Length == 0 && string.IsNullOrWhiteSpace(_currentConversationSummary))
+            {
+                _chatPanel.AddSystemMessage("Il n'y a pas encore assez d'ancien contexte à résumer. Les six messages les plus récents sont gardés tels quels.", MessageType.Info);
+                return;
+            }
+
+            _contextCompactionTargetThroughIndex = targetThroughIndex;
+            _isContextCompacting = true;
+            _isGenerating = true;
+            _isCancellingGeneration = false;
+            _generationTimedOut = false;
+            _generationLastProgressTime = DateTime.Now;
+            _inputPanel.SetGenerating(true);
+            _inputPanel.SetCancelling(false);
+            UpdateComparisonControls();
+            _statusBar.SetStatus("Préparation de la compaction avec le modèle de cette conversation : " + _selectedModelName + "…", StatusType.Info);
+            _generationWatchdog?.Dispose();
+            _generationWatchdog = new System.Threading.Timer(
+                GenerationWatchdogCallback,
+                null,
+                TimeSpan.FromSeconds(GenerationTimeoutSeconds),
+                Timeout.InfiniteTimeSpan);
+
+            var request = new
+            {
+                type = "compact_context",
+                model_path = _selectedModelPath,
+                messages = sourceMessages,
+                previous_summary = _currentConversationSummary,
+                context_size = GetCurrentConversationContextSize(),
+                ngl = _appSettings.Ngl,
+                threads = _appSettings.Threads > 0 ? _appSettings.Threads : Environment.ProcessorCount,
+                use_mmap = _appSettings.UseMmapForModel,
+                timeout_seconds = GenerationTimeoutSeconds
+            };
+            QueuePythonBackendWrite(JsonConvert.SerializeObject(request), exception =>
+            {
+                if (IsDisposed || Disposing || !IsHandleCreated) return;
+                BeginInvoke(new Action(() => FinishContextCompaction(new PythonMessage
+                {
+                    Type = "context_compaction_error",
+                    Content = "Impossible d'envoyer la demande au backend : " + exception.Message
+                }, succeeded: false)));
+            });
+        }
+
+        private void FinishContextCompaction(PythonMessage message, bool succeeded)
+        {
+            if (!_isContextCompacting)
+                return;
+
+            var cancellationRequested = _isCancellingGeneration || message.Cancelled;
+
+            _generationWatchdog?.Dispose();
+            _generationWatchdog = null;
+            _streamRenderTimer.Stop();
+            _isContextCompacting = false;
+            _isGenerating = false;
+            _isStreamingResponse = false;
+            _isCancellingGeneration = false;
+            _generationTimedOut = false;
+            _inputPanel.SetGenerating(false);
+            _inputPanel.SetCancelling(false);
+            UpdateComparisonControls();
+
+            if (succeeded && !string.IsNullOrWhiteSpace(message.Content))
+            {
+                _currentConversationSummary = message.Content.Trim();
+                _currentConversationSummaryThroughMessageIndex = _contextCompactionTargetThroughIndex;
+                ClearCurrentConversationContextUsage();
+                SaveConversation();
+                _statusBar.SetStatus("Contexte compacté avec " + _selectedModelName, StatusType.Success);
+                _chatPanel.AddSystemMessage(
+                    "Le modèle a compacté l'ancien contexte. Les messages restent visibles; le résumé généré sera utilisé avec les échanges récents dans les prochaines requêtes.",
+                    MessageType.Success);
+            }
+            else
+            {
+                var cancelled = cancellationRequested;
+                var details = string.IsNullOrWhiteSpace(message.Content) ? "Le modèle n'a pas produit de résumé." : message.Content;
+                _statusBar.SetStatus(cancelled ? "Compaction du contexte annulée" : "Échec de la compaction du contexte",
+                    cancelled ? StatusType.Warning : StatusType.Error);
+                _chatPanel.AddSystemMessage(cancelled ? "Compaction du contexte annulée." : details, cancelled ? MessageType.Info : MessageType.Error);
+            }
+
+            ApplyPendingUpdateWhenIdle();
         }
 
         private string? PromptForText(string title, string prompt, string initialValue)
@@ -3278,11 +3501,14 @@ namespace LocalAIApp
                 if (settingsForm.ShowDialog(this) == DialogResult.OK)
                 {
                     var themeChanged = _appSettings.DarkMode != settingsForm.Settings.DarkMode;
+                    var contextSizeChanged = _appSettings.ContextSize != settingsForm.Settings.ContextSize;
                     var searchModeChanged = !string.Equals(
                         _appSettings.DefaultTextModelPath,
                         settingsForm.Settings.DefaultTextModelPath,
                         StringComparison.OrdinalIgnoreCase);
                     _appSettings = settingsForm.Settings;
+                    if (contextSizeChanged && _currentConversationContextSizeOverride == null)
+                        ClearCurrentConversationContextUsage();
                     _inputPanel.SetGoalModeEnabled(!_appSettings.UltraLiteMode);
                     _inputPanel.SetShowGenerationSpeed(_appSettings.ShowGenerationSpeed);
                     ApplyVoiceConversationMode();
@@ -4094,7 +4320,11 @@ namespace LocalAIApp
                     IsVoiceConversation = _currentConversationIsVoice,
                     IsPinned = _currentConversationIsPinned,
                     GroupName = _currentConversationGroup,
-                    ContextSizeOverride = _currentConversationContextSizeOverride
+                    ContextSizeOverride = _currentConversationContextSizeOverride,
+                    ContextSummary = _currentConversationSummary,
+                    ContextSummaryThroughMessageIndex = _currentConversationSummaryThroughMessageIndex,
+                    ContextTokensUsed = _currentConversationContextTokensUsed,
+                    ContextTokenCapacity = _currentConversationContextCapacity
                 };
 
                 var json = JsonConvert.SerializeObject(data, Formatting.Indented);
@@ -4159,12 +4389,47 @@ namespace LocalAIApp
             _currentConversationIsPinned = false;
             _currentConversationGroup = "";
             _currentConversationContextSizeOverride = null;
+            ClearCurrentConversationSummary();
+        }
+
+        private void ClearCurrentConversationContextUsage()
+        {
+            _currentConversationContextTokensUsed = null;
+            _currentConversationContextCapacity = 0;
+            System.Threading.Interlocked.Exchange(ref _contextPromptTokenCount, -1);
+            System.Threading.Interlocked.Exchange(ref _contextCapacityTokenCount, 0);
+            System.Threading.Interlocked.Exchange(ref _contextSegmentGeneratedTokens, 0);
+            _inputPanel?.SetContextUsage(null, 0);
+        }
+
+        private void ClearCurrentConversationSummary()
+        {
+            _currentConversationSummary = "";
+            _currentConversationSummaryThroughMessageIndex = 0;
+            ClearCurrentConversationContextUsage();
         }
 
         private int GetCurrentConversationContextSize() =>
             _currentConversationContextSizeOverride is > 0
                 ? _currentConversationContextSizeOverride.Value
                 : Math.Max(0, _appSettings.ContextSize);
+
+        private void UpdateContextUsageFromStreamEnd(PythonMessage message)
+        {
+            var promptTokens = message.PromptTokens ??
+                System.Threading.Interlocked.CompareExchange(ref _contextPromptTokenCount, 0, 0);
+            if (promptTokens < 0)
+                return;
+
+            var generatedTokens = message.CompletionTokens ?? (int)Math.Min(
+                int.MaxValue,
+                Math.Max(0, System.Threading.Interlocked.Read(ref _contextSegmentGeneratedTokens)));
+            var capacity = GetCurrentConversationContextSize();
+            var used = Math.Min(int.MaxValue, (long)promptTokens + Math.Max(0, generatedTokens));
+            _currentConversationContextTokensUsed = (int)used;
+            _currentConversationContextCapacity = capacity;
+            _inputPanel.SetContextUsage((int)used, capacity);
+        }
 
         private void ClearPendingConversationTitleRequests()
         {
@@ -4420,6 +4685,15 @@ namespace LocalAIApp
                     _currentConversationContextSizeOverride = data.ContextSizeOverride is > 0
                         ? data.ContextSizeOverride
                         : null;
+                    _currentConversationSummary = data.ContextSummary ?? "";
+                    _currentConversationSummaryThroughMessageIndex = Math.Clamp(
+                        data.ContextSummaryThroughMessageIndex, 0, _currentConversation.Count);
+                    var currentContextCapacity = GetCurrentConversationContextSize();
+                    _currentConversationContextTokensUsed = data.ContextTokenCapacity == currentContextCapacity
+                        ? data.ContextTokensUsed
+                        : null;
+                    _currentConversationContextCapacity = currentContextCapacity;
+                    _inputPanel.SetContextUsage(_currentConversationContextTokensUsed, _currentConversationContextCapacity);
                     _currentConversationTitle = !string.IsNullOrWhiteSpace(data.Title)
                         ? data.Title
                         : Path.GetFileNameWithoutExtension(file).Replace("conversation_", "");
@@ -4717,6 +4991,10 @@ namespace LocalAIApp
         public bool IsPinned { get; set; }
         public string GroupName { get; set; } = "";
         public int? ContextSizeOverride { get; set; }
+        public string ContextSummary { get; set; } = "";
+        public int ContextSummaryThroughMessageIndex { get; set; }
+        public int? ContextTokensUsed { get; set; }
+        public int ContextTokenCapacity { get; set; }
     }
 
     public class PythonMessage
@@ -4744,6 +5022,8 @@ namespace LocalAIApp
         public int? PromptTokens { get; set; }
         [JsonProperty("completion_tokens")]
         public int? CompletionTokens { get; set; }
+        [JsonProperty("context_size")]
+        public int? ContextSize { get; set; }
         public JArray Recipes { get; set; }
         public JArray Files { get; set; }
         public JArray Errors { get; set; }
@@ -5287,6 +5567,8 @@ namespace LocalAIApp
         private bool _goalModePrefix;
         private bool _showGenerationSpeed;
         private double? _generationSpeed;
+        private int? _contextTokensUsed;
+        private int _contextCapacity;
         private string _draftBeforeMessageEdit = "";
         private readonly List<ChatAttachment> _attachments = new();
         private List<ChatAttachment> _draftAttachmentsBeforeMessageEdit = new();
@@ -5535,6 +5817,13 @@ namespace LocalAIApp
             if (!_showGenerationSpeed || !_isGenerating || !double.IsFinite(tokensPerSecond))
                 return;
             _generationSpeed = tokensPerSecond;
+            UpdateModelLabel();
+        }
+
+        public void SetContextUsage(int? usedTokens, int capacityTokens)
+        {
+            _contextTokensUsed = usedTokens is >= 0 ? usedTokens : null;
+            _contextCapacity = capacityTokens > 0 ? capacityTokens : 0;
             UpdateModelLabel();
         }
 
@@ -5820,10 +6109,16 @@ namespace LocalAIApp
                     : _modelSelected ? ThemeColors.Success : ThemeColors.TextMuted;
             }
 
+            var activityDetails = new List<string>();
             if (_showGenerationSpeed && _isGenerating && _generationSpeed is double speed)
-                label = _goalModePrefix
-                    ? $"Goal mode · {speed:0.0} tokens/s"
-                    : $"{speed:0.0} tokens/s · {label}";
+                activityDetails.Add($"{speed:0.0} tokens/s");
+            if (_contextTokensUsed is int usedTokens && _contextCapacity > 0)
+            {
+                var remainingTokens = Math.Max(0, _contextCapacity - usedTokens);
+                activityDetails.Add($"Contexte {usedTokens:N0} / {_contextCapacity:N0} tokens · {remainingTokens:N0} restants");
+            }
+            if (activityDetails.Count > 0)
+                label = string.Join(" · ", activityDetails) + " · " + label;
 
             _modelLabel.Text = label;
             _modelLabel.ForeColor = color;
@@ -5886,6 +6181,7 @@ namespace LocalAIApp
         public event Action<string>? SetConversationGroupRequested;
         public event Action<string, string>? ChangeConversationModelRequested;
         public event Action<string, bool, int?>? SetConversationContextRequested;
+        public event Action<string>? CompactConversationRequested;
 
         private TextBox _folderTextBox;
         private ModernButton _browseBtn;
@@ -6520,6 +6816,10 @@ namespace LocalAIApp
             contextMenu.DropDownItems.Add(setContextItem);
             contextMenu.DropDownItems.Add(clearContextItem);
             contextMenu.ForeColor = ThemeColors.TextPrimary;
+
+            var compactItem = new ToolStripMenuItem("Compacter le contexte avec le modèle de cette conversation", null, (_, _) =>
+                CompactConversationRequested?.Invoke(selectedFile));
+            compactItem.ForeColor = ThemeColors.TextPrimary;
             
             var deleteItem = new ToolStripMenuItem("Supprimer", null, (s, e) => 
             {
@@ -6533,6 +6833,7 @@ namespace LocalAIApp
             menu.Items.Add(groupItem);
             menu.Items.Add(modelMenu);
             menu.Items.Add(contextMenu);
+            menu.Items.Add(compactItem);
             menu.Items.Add(new ToolStripSeparator { ForeColor = ThemeColors.Border });
             menu.Items.Add(deleteItem);
             
