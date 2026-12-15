@@ -1,8 +1,10 @@
 ## Build failure details
 
 ```text
-Aucune release ou paire de moteurs stable-diffusion.cpp Windows x64 Vulkan et CPU en cache n'a été trouvée.
-at <ScriptBlock>, D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1: line 258
-at <ScriptBlock>, D:\a\_temp\1a418869-3995-4527-902e-2d9d9544bbe9.ps1: line 12
+At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:265 char:102
++ … ) { " Réponse de l’API GitHub : $sdApiError" } else { ' L’API a répon …
++                                                             ~~~
+Unexpected token 'API' in expression or statement.
+at <ScriptBlock>, D:\a\_temp\3651564c-668c-4768-92c7-9720e0bb7b1a.ps1: line 12
 at <ScriptBlock>, <No file>: line 1
 ```
