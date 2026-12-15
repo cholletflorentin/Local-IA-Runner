@@ -25,7 +25,7 @@ namespace LocalAIApp
         public HuggingFaceDownloadForm(string modelsFolder)
         {
             Text = "Télécharger un modèle Hugging Face";
-            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
+            Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             StartPosition = FormStartPosition.CenterParent;
             MinimumSize = new Size(680, 510);
             Size = new Size(760, 590);
