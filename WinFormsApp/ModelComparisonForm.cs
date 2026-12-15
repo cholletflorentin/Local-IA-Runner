@@ -44,6 +44,8 @@ namespace LocalAIApp
             Text = "Comparer deux modèles";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
             Size = new Size(1120, 780);
             MinimumSize = new Size(850, 620);
             BackColor = ThemeColors.Background;

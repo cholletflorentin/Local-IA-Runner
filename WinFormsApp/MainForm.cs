@@ -187,6 +187,8 @@ namespace LocalAIApp
 
         private void InitializeComponent()
         {
+            this.AutoScaleMode = AutoScaleMode.Dpi;
+            this.AutoScaleDimensions = new SizeF(96f, 96f);
             this.Text = "Local IA Runner";
             this.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             this.Size = new Size(1440, 900);
@@ -6250,8 +6252,8 @@ namespace LocalAIApp
             if (rect.Width <= 0 || rect.Height <= 0)
                 return path;
 
-            var d = Math.Max(1, Math.Min(Math.Max(0, radius) * 2, Math.Min(rect.Width, rect.Height)));
-            if (d <= 1)
+            var d = Math.Min(Math.Max(0, radius) * 2, Math.Min(rect.Width, rect.Height));
+            if (radius <= 0 || d <= 2)
             {
                 path.AddRectangle(rect);
                 return path;
@@ -8008,9 +8010,11 @@ namespace LocalAIApp
         private void InitializeComponent()
         {
             this.Text = "Parametres";
+            this.AutoScaleMode = AutoScaleMode.Dpi;
+            this.AutoScaleDimensions = new SizeF(96f, 96f);
             this.ClientSize = new Size(680, 680);
             this.StartPosition = FormStartPosition.CenterParent;
-            this.MinimumSize = new Size(620, 600);
+            this.MinimumSize = new Size(660, 600);
             this.BackColor = ThemeColors.Background;
             this.ForeColor = ThemeColors.TextPrimary;
             this.Font = new Font("Segoe UI", 10f);
@@ -8691,7 +8695,7 @@ namespace LocalAIApp
             var descriptionFont = new Font("Segoe UI", 9.5f);
             var editorBelow = editorBelowTitle ||
                 (editor is CheckBox checkBox &&
-                 TextRenderer.MeasureText(checkBox.Text, checkBox.Font).Width > 170);
+                 TextRenderer.MeasureText(checkBox.Text, checkBox.Font).Width > 124);
             var descriptionHeight = Math.Max(22, TextRenderer.MeasureText(
                 description ?? "",
                 descriptionFont,
@@ -8719,7 +8723,8 @@ namespace LocalAIApp
                 ForeColor = ThemeColors.TextPrimary,
                 Font = titleFont,
                 TextAlign = ContentAlignment.MiddleLeft,
-                AutoSize = false
+                AutoSize = false,
+                AutoEllipsis = true
             };
             var descriptionLabel = new Label
             {

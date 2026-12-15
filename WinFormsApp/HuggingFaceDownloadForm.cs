@@ -2,7 +2,9 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -14,6 +16,7 @@ namespace LocalAIApp
 {
     public sealed class HuggingFaceDownloadForm : Form
     {
+        private static readonly HttpClient DnsResolverClient = new() { Timeout = TimeSpan.FromSeconds(8) };
         private static readonly HttpClient HubClient = CreateHubClient();
 
         private readonly TabControl _tabs;
@@ -45,6 +48,8 @@ namespace LocalAIApp
             Text = "Catalogue de modèles Hugging Face — Local IA Runner";
             Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
             MinimumSize = new Size(760, 570);
             Size = new Size(900, 690);
             BackColor = ThemeColors.Background;
@@ -80,6 +85,7 @@ namespace LocalAIApp
             _modelList.Columns.Add("Modèle public", 510);
             _modelList.Columns.Add("Téléchargements", 120, HorizontalAlignment.Right);
             _modelList.Columns.Add("Likes", 75, HorizontalAlignment.Right);
+            _modelList.ClientSizeChanged += (_, _) => AdjustModelColumns();
             _modelList.SelectedIndexChanged += async (_, _) => await LoadSelectedModelFilesAsync();
 
             _fileComboBox = new ComboBox
@@ -612,10 +618,120 @@ namespace LocalAIApp
 
         private static HttpClient CreateHubClient()
         {
-            var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            var handler = new SocketsHttpHandler
+            {
+                ConnectTimeout = TimeSpan.FromSeconds(20),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+                ConnectCallback = ConnectWithDnsFallbackAsync
+            };
+            var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
             client.DefaultRequestHeaders.UserAgent.ParseAdd("LocalIARunner/1.0 (+https://github.com/cholletflorentin/Local-IA-Runner)");
             client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
             return client;
+        }
+
+        private static async ValueTask<Stream> ConnectWithDnsFallbackAsync(
+            SocketsHttpConnectionContext context,
+            CancellationToken cancellationToken)
+        {
+            var endpoint = context.DnsEndPoint;
+            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(endpoint, cancellationToken);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (SocketException dnsError) when (
+                IsDnsLookupFailure(dnsError) && IsHuggingFaceHost(endpoint.Host))
+            {
+                socket.Dispose();
+                IPAddress[] addresses;
+                try
+                {
+                    addresses = await ResolveHuggingFaceHostAsync(endpoint.Host, cancellationToken);
+                }
+                catch (Exception fallbackError) when (fallbackError is not OperationCanceledException)
+                {
+                    throw new HttpRequestException(
+                        $"Le DNS local ne résout pas {endpoint.Host} (WinError 11001) et la résolution HTTPS de secours a échoué : {fallbackError.Message}",
+                        dnsError);
+                }
+
+                Exception? lastConnectionError = null;
+                foreach (var address in addresses)
+                {
+                    var fallbackSocket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+                    {
+                        NoDelay = true
+                    };
+                    try
+                    {
+                        await fallbackSocket.ConnectAsync(new IPEndPoint(address, endpoint.Port), cancellationToken);
+                        return new NetworkStream(fallbackSocket, ownsSocket: true);
+                    }
+                    catch (SocketException exception)
+                    {
+                        lastConnectionError = exception;
+                        fallbackSocket.Dispose();
+                    }
+                    catch
+                    {
+                        fallbackSocket.Dispose();
+                        throw;
+                    }
+                }
+
+                throw new HttpRequestException(
+                    $"Le DNS HTTPS a trouvé Hugging Face, mais la connexion à {endpoint.Host} a échoué.",
+                    lastConnectionError ?? dnsError);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+
+        private static async Task<IPAddress[]> ResolveHuggingFaceHostAsync(
+            string host,
+            CancellationToken cancellationToken)
+        {
+            var url = "https://dns.google/resolve?name=" + Uri.EscapeDataString(host) + "&type=A";
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Accept.ParseAdd("application/dns-json");
+            using var response = await DnsResolverClient.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            response.EnsureSuccessStatusCode();
+
+            var payload = JObject.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+            var answers = payload["Answer"] as JArray;
+            if (answers == null)
+                return Array.Empty<IPAddress>();
+
+            return answers
+                .Where(answer => answer.Value<int?>("type") is 1 or 28)
+                .Select(answer => IPAddress.TryParse(answer.Value<string>("data"), out var address) ? address : null)
+                .Where(address => address != null)
+                .Cast<IPAddress>()
+                .Distinct()
+                .ToArray();
+        }
+
+        private static bool IsHuggingFaceHost(string host) =>
+            string.Equals(host, "huggingface.co", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(host, "www.huggingface.co", StringComparison.OrdinalIgnoreCase);
+
+        private static bool IsDnsLookupFailure(SocketException exception) =>
+            exception.ErrorCode == 11001 || exception.SocketErrorCode == SocketError.HostNotFound ||
+            exception.SocketErrorCode == SocketError.NoData;
+
+        private void AdjustModelColumns()
+        {
+            if (_modelList.Columns.Count < 3)
+                return;
+            _modelList.Columns[0].Width = Math.Max(260, _modelList.ClientSize.Width - 210);
+            _modelList.Columns[1].Width = 135;
+            _modelList.Columns[2].Width = 70;
         }
 
         private static string GetModelInfoUrl(string repository)
@@ -635,12 +751,16 @@ namespace LocalAIApp
 
         private static string GetNetworkError(Exception exception)
         {
+            var messages = new List<string>();
+            for (var current = exception; current != null; current = current.InnerException)
+                if (!string.IsNullOrWhiteSpace(current.Message))
+                    messages.Add(current.Message);
+            var message = string.Join(" — ", messages.Distinct(StringComparer.OrdinalIgnoreCase));
             var baseException = exception.GetBaseException();
-            var message = baseException.Message;
             if (baseException is SocketException socketException && socketException.ErrorCode == 11001)
-                return "nom DNS Hugging Face introuvable (11001). Vérifie la connexion, le DNS ou le proxy.";
+                return "WinError 11001 : le nom d’hôte Hugging Face reste introuvable après la tentative DNS HTTPS de secours. Vérifie l’accès Internet ou le proxy. " + message;
             if (message.Contains("11001", StringComparison.OrdinalIgnoreCase))
-                return "nom DNS Hugging Face introuvable (11001). Vérifie la connexion, le DNS ou le proxy.";
+                return "WinError 11001 : le nom d’hôte Hugging Face reste introuvable après la tentative DNS HTTPS de secours. Vérifie l’accès Internet ou le proxy. " + message;
             if (message.Contains("403", StringComparison.OrdinalIgnoreCase))
                 return "accès refusé. Le dépôt peut être privé ou demander l’acceptation de sa licence.";
             return message;

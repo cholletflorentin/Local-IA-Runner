@@ -132,6 +132,8 @@ namespace LocalAIApp
             Text = "Génération d'images";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
             Size = new Size(1200, 820);
             MinimumSize = new Size(900, 650);
             BackColor = ThemeColors.Background;

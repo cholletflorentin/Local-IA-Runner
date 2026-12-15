@@ -53,6 +53,8 @@ namespace LocalAIApp
             Text = "Forum des IA";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
             Size = new Size(980, 660);
             MinimumSize = new Size(720, 480);
             BackColor = ThemeColors.Background;

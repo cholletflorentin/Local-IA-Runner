@@ -53,6 +53,8 @@ namespace LocalAIApp
             Text = "Suivi des tâches IA";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             StartPosition = FormStartPosition.CenterParent;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
             Size = new Size(1000, 720);
             MinimumSize = new Size(720, 480);
             BackColor = ThemeColors.Background;
