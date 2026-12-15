@@ -1,19 +1,19 @@
 {
-  "tag_name": "v1.0.94",
-  "html_url": "https://github.com/cholletflorentin/Local-IA-Runner/releases/tag/v1.0.94",
-  "body": "## Nouveautés de Local IA Runner 1.0.94\r\n\r\n- Corrige la syntaxe PowerShell du build installateur\r\n\r\n## Téléchargements\r\n\r\n- LocalIARunner-Setup-x64.exe : installateur Windows 10/11 x64. L'application l'utilise aussi pour appliquer les mises à jour.\r\n- LocalIARunner-Portable-x64-1.0.94.zip : version portable à extraire et lancer.\r\n\r\nLes modèles IA ne sont pas inclus; ils doivent être téléchargés séparément ou déjà présents sur l'ordinateur.",
+  "tag_name": "v1.0.95",
+  "html_url": "https://github.com/cholletflorentin/Local-IA-Runner/releases/tag/v1.0.95",
+  "body": "## Nouveautés de Local IA Runner 1.0.95\r\n\r\n- Ajoute le catalogue Hugging Face et corrige la persistance vocale\r\n\r\n## Téléchargements\r\n\r\n- LocalIARunner-Setup-x64.exe : installateur Windows 10/11 x64. L'application l'utilise aussi pour appliquer les mises à jour.\r\n- LocalIARunner-Portable-x64-1.0.95.zip : version portable à extraire et lancer.\r\n\r\nLes modèles IA ne sont pas inclus; ils doivent être téléchargés séparément ou déjà présents sur l'ordinateur.",
   "assets": [
     {
       "name": "LocalIARunner-Setup-x64.exe",
-      "browser_download_url": "https://github.com/cholletflorentin/Local-IA-Runner/releases/download/v1.0.94/LocalIARunner-Setup-x64.exe",
-      "digest": "sha256:8c859ebd1cd6e6cd812a78e799f92d73cca7908b68ce30060e19b7d020796d24",
-      "size": 100693322
+      "browser_download_url": "https://github.com/cholletflorentin/Local-IA-Runner/releases/download/v1.0.95/LocalIARunner-Setup-x64.exe",
+      "digest": "sha256:ffab87c2cd9891b255260ac0c8153f5c9c3a7f43d3bfdf403eeb04273ba36c57",
+      "size": 100707794
     },
     {
-      "name": "LocalIARunner-Portable-x64-1.0.94.zip",
-      "browser_download_url": "https://github.com/cholletflorentin/Local-IA-Runner/releases/download/v1.0.94/LocalIARunner-Portable-x64-1.0.94.zip",
-      "digest": "sha256:cb392a4ca7b3e1ed69b2f5fed5a6e2528ef5a75b7082db8a60e9aeba069f0df7",
-      "size": 146816418
+      "name": "LocalIARunner-Portable-x64-1.0.95.zip",
+      "browser_download_url": "https://github.com/cholletflorentin/Local-IA-Runner/releases/download/v1.0.95/LocalIARunner-Portable-x64-1.0.95.zip",
+      "digest": "sha256:dd2a7ea270d011b6caa9a97015c50ea2cb7c065231560c2ce230a8e2351e5391",
+      "size": 146821294
     }
   ]
 }
