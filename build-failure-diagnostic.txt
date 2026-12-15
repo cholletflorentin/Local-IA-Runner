@@ -1,12 +1,8 @@
 ## Build failure details
 
 ```text
-dotnet publish a échoué avec le code 1
-D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\MainForm.cs(3830,23): warning CS8618: Non-nullable property 'Error' must contain a non-null value when exiting constructor. Consider adding the 'required' modifier or declaring the property as nullable. [D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\LocalAIApp.csproj]
-D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\MainForm.cs(3833,23): warning CS8618: Non-nullable property 'Errors' must contain a non-null value when exiting constructor. Consider adding the 'required' modifier or declaring the property as nullable. [D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\LocalAIApp.csproj]
-D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\HtmlChatPanel.cs(809,47): error CS0120: An object reference is required for the non-static field, method, or property 'ChatPanel._speechSupported' [D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\LocalAIApp.csproj]
-D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\HtmlChatPanel.cs(810,29): error CS0120: An object reference is required for the non-static field, method, or property 'ChatPanel._speechPendingMessageIndices' [D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\LocalAIApp.csproj]
-at <ScriptBlock>, D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1: line 68
-at <ScriptBlock>, D:\a\_temp\bf7da63e-7c3f-47dd-a8af-f2702cdfe61f.ps1: line 12
+Aucune release ou paire de moteurs stable-diffusion.cpp Windows x64 Vulkan et CPU en cache n'a été trouvée.
+at <ScriptBlock>, D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1: line 258
+at <ScriptBlock>, D:\a\_temp\1a418869-3995-4527-902e-2d9d9544bbe9.ps1: line 12
 at <ScriptBlock>, <No file>: line 1
 ```
