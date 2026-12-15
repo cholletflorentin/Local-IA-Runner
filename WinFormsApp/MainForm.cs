@@ -89,6 +89,7 @@ namespace LocalAIApp
         private long _contextSegmentGeneratedTokens;
         private int _contextCompactionTargetThroughIndex;
         private bool _isContextCompacting;
+        private string _contextCompactionModelName = "";
         private bool _automaticContextCompactionAttempted;
         private bool _resumeAfterContextCompaction;
         private Message? _contextCompactionRetryMessage;
@@ -2124,20 +2125,24 @@ namespace LocalAIApp
                             }
                             break;
                         case "context_compaction_progress":
-                            if (!string.Equals(msg.Status, "heartbeat", StringComparison.OrdinalIgnoreCase))
-                                MarkGenerationProgress();
+                            MarkGenerationProgress();
+                            if ((msg.Content ?? "").StartsWith(
+                                    "Le modèle dédié n’a pas pu être chargé", StringComparison.OrdinalIgnoreCase))
+                                _contextCompactionModelName = _selectedModelName;
                             ShowSubagentActivity(activate: false);
                             _subagentActivityForm?.AppendContextCompactionActivity("progress", msg.Content ?? "Compaction du contexte en cours…");
                             _statusBar.SetStatus(msg.Content ?? "Compaction du contexte en cours…", StatusType.Info);
                             break;
+                        case "context_compaction_delta":
+                            MarkGenerationProgress();
+                            ShowSubagentActivity(activate: false);
+                            _subagentActivityForm?.AppendContextCompactionActivity("delta", msg.Content ?? "");
+                            _statusBar.SetStatus("Compaction du contexte — résumé en cours…", StatusType.Info);
+                            break;
                         case "context_compaction_complete":
                         {
-                            var compactedSummary = (msg.Content ?? "").Trim();
                             _subagentActivityForm?.AppendContextCompactionActivity(
-                                "complete",
-                                string.IsNullOrWhiteSpace(compactedSummary)
-                                    ? "Résumé généré et enregistré pour les prochains messages."
-                                    : "Résumé final enregistré pour les prochains messages :\n\n" + compactedSummary);
+                                "complete", "Résumé final enregistré pour les prochains messages.");
                             FinishContextCompaction(msg, succeeded: true);
                             break;
                         }
@@ -3685,7 +3690,29 @@ namespace LocalAIApp
             _inputPanel.SetGenerating(true);
             _inputPanel.SetCancelling(false);
             UpdateComparisonControls();
-            _statusBar.SetStatus("Préparation de la compaction avec le modèle de cette conversation : " + _selectedModelName + "…", StatusType.Info);
+            var conversationModelPath = _selectedModelPath;
+            var conversationModelName = string.IsNullOrWhiteSpace(_selectedModelName)
+                ? Path.GetFileNameWithoutExtension(conversationModelPath)
+                : _selectedModelName;
+            var configuredCompactionModelPath = (_appSettings.ContextCompactionModelPath ?? "").Trim();
+            var useDedicatedCompactionModel = _appSettings.UseDedicatedContextCompactionModel &&
+                File.Exists(configuredCompactionModelPath) &&
+                string.Equals(Path.GetExtension(configuredCompactionModelPath), ".gguf", StringComparison.OrdinalIgnoreCase) &&
+                !Path.GetFileNameWithoutExtension(configuredCompactionModelPath)
+                    .Contains("mmproj", StringComparison.OrdinalIgnoreCase);
+            var compactionModelPath = useDedicatedCompactionModel
+                ? configuredCompactionModelPath
+                : conversationModelPath;
+            _contextCompactionModelName = useDedicatedCompactionModel
+                ? Path.GetFileNameWithoutExtension(compactionModelPath)
+                : conversationModelName;
+            var compactionModelDescription = useDedicatedCompactionModel
+                ? "le modèle dédié « " + _contextCompactionModelName + " »"
+                : "le modèle de cette conversation « " + conversationModelName + " »";
+            var compactionFallbackNote = _appSettings.UseDedicatedContextCompactionModel && !useDedicatedCompactionModel
+                ? " Le modèle dédié est introuvable ou invalide; le modèle de la conversation sera utilisé."
+                : "";
+            _statusBar.SetStatus("Préparation de la compaction avec " + compactionModelDescription + "…" + compactionFallbackNote, StatusType.Info);
             _generationWatchdog?.Dispose();
             _generationWatchdog = new System.Threading.Timer(
                 GenerationWatchdogCallback,
@@ -3695,12 +3722,13 @@ namespace LocalAIApp
 
             ShowSubagentActivity(activate: false);
             _subagentActivityForm?.AppendContextCompactionActivity(
-                "start", "Résumé des anciens échanges avec " + _selectedModelName + "…");
+                "start", "Résumé des anciens échanges avec " + _contextCompactionModelName + "…");
 
             var request = new
             {
                 type = "compact_context",
-                model_path = _selectedModelPath,
+                model_path = compactionModelPath,
+                restore_model_path = conversationModelPath,
                 messages = sourceMessages,
                 previous_summary = _currentConversationSummary,
                 context_size = GetCurrentConversationContextSize(),
@@ -3792,7 +3820,10 @@ namespace LocalAIApp
                 }
                 else
                 {
-                    _statusBar.SetStatus("Contexte compacté avec " + _selectedModelName, StatusType.Success);
+                    _statusBar.SetStatus(
+                        "Contexte compacté avec " + (string.IsNullOrWhiteSpace(_contextCompactionModelName)
+                            ? _selectedModelName
+                            : _contextCompactionModelName), StatusType.Success);
                     _chatPanel.AddSystemMessage(
                         "Le modèle a compacté l'ancien contexte. Les messages restent visibles; le résumé généré sera utilisé avec les échanges récents dans les prochaines requêtes.",
                         MessageType.Success);
@@ -5309,6 +5340,8 @@ namespace LocalAIApp
         public bool IncludeCurrentDateTime { get; set; } = false;
         public bool UseDedicatedConversationTitleModel { get; set; } = false;
         public string ConversationTitleModelPath { get; set; } = "";
+        public bool UseDedicatedContextCompactionModel { get; set; } = false;
+        public string ContextCompactionModelPath { get; set; } = "";
         public bool UltraLiteMode { get; set; } = false;
         public bool EnableWebAccess { get; set; } = true;
         public bool EnableCodeExecution { get; set; } = false;
@@ -7497,6 +7530,9 @@ namespace LocalAIApp
         private CheckBox _useDedicatedConversationTitleModelCheckBox = null!;
         private ModernTextBox _conversationTitleModelPathTextBox = null!;
         private Control _conversationTitleModelPicker = null!;
+        private CheckBox _useDedicatedContextCompactionModelCheckBox = null!;
+        private ModernTextBox _contextCompactionModelPathTextBox = null!;
+        private Control _contextCompactionModelPicker = null!;
         private CheckBox _webAccessCheckBox = null!;
         private CheckBox _codeExecutionCheckBox = null!;
         private CheckBox _systemCommandCheckBox = null!;
@@ -7554,6 +7590,8 @@ namespace LocalAIApp
                 IncludeCurrentDateTime = currentSettings.IncludeCurrentDateTime,
                 UseDedicatedConversationTitleModel = currentSettings.UseDedicatedConversationTitleModel,
                 ConversationTitleModelPath = currentSettings.ConversationTitleModelPath ?? "",
+                UseDedicatedContextCompactionModel = currentSettings.UseDedicatedContextCompactionModel,
+                ContextCompactionModelPath = currentSettings.ContextCompactionModelPath ?? "",
                 UltraLiteMode = currentSettings.UltraLiteMode,
                 EnableWebAccess = currentSettings.EnableWebAccess,
                 EnableCodeExecution = currentSettings.EnableCodeExecution,
@@ -7707,6 +7745,34 @@ namespace LocalAIApp
                 "Modèle GGUF dédié",
                 "Choisis un modèle local pour générer les titres. Si le fichier est indisponible, l'application reprend le modèle du chat.",
                 _conversationTitleModelPicker,
+                editorBelowTitle: true,
+                height: 112));
+
+            _useDedicatedContextCompactionModelCheckBox = new CheckBox
+            {
+                Text = "Utiliser un modèle dédié à la compaction",
+                AutoSize = true,
+                ForeColor = ThemeColors.TextPrimary,
+                BackColor = ThemeColors.Surface,
+                FlatStyle = FlatStyle.Flat
+            };
+            content.Controls.Add(CreateSettingCard(
+                "Modèle de compaction du contexte",
+                "Désactivé par défaut : la conversation est compactée par son modèle actuel. Active cette option pour en choisir un autre; le modèle de la conversation sera rechargé ensuite.",
+                _useDedicatedContextCompactionModelCheckBox,
+                editorBelowTitle: true,
+                height: 108));
+
+            _contextCompactionModelPathTextBox = CreateModelPathTextBox();
+            _contextCompactionModelPicker = CreateModelPathPicker(
+                _contextCompactionModelPathTextBox, BrowseContextCompactionModel);
+            _contextCompactionModelPicker.Enabled = false;
+            _useDedicatedContextCompactionModelCheckBox.CheckedChanged += (_, _) =>
+                _contextCompactionModelPicker.Enabled = _useDedicatedContextCompactionModelCheckBox.Checked;
+            content.Controls.Add(CreateSettingCard(
+                "Modèle GGUF de compaction",
+                "Choisis un modèle local. Si le fichier est absent ou invalide, le modèle de la conversation sera utilisé.",
+                _contextCompactionModelPicker,
                 editorBelowTitle: true,
                 height: 112));
 
@@ -8386,6 +8452,20 @@ namespace LocalAIApp
                 _conversationTitleModelPathTextBox.Text = dialog.FileName;
         }
 
+        private void BrowseContextCompactionModel(object? sender, EventArgs e)
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Title = "Choisir le modèle GGUF de compaction du contexte",
+                Filter = "Modèles GGUF (*.gguf)|*.gguf|Tous les fichiers (*.*)|*.*",
+                CheckFileExists = true,
+                FileName = File.Exists(_contextCompactionModelPathTextBox.Text)
+                    ? _contextCompactionModelPathTextBox.Text : ""
+            };
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+                _contextCompactionModelPathTextBox.Text = dialog.FileName;
+        }
+
         private void BrowseDefaultImageModel(object? sender, EventArgs e)
         {
             using var dialog = new OpenFileDialog
@@ -8440,6 +8520,9 @@ namespace LocalAIApp
             _useDedicatedConversationTitleModelCheckBox.Checked = Settings.UseDedicatedConversationTitleModel;
             _conversationTitleModelPathTextBox.Text = Settings.ConversationTitleModelPath ?? "";
             _conversationTitleModelPicker.Enabled = Settings.UseDedicatedConversationTitleModel;
+            _useDedicatedContextCompactionModelCheckBox.Checked = Settings.UseDedicatedContextCompactionModel;
+            _contextCompactionModelPathTextBox.Text = Settings.ContextCompactionModelPath ?? "";
+            _contextCompactionModelPicker.Enabled = Settings.UseDedicatedContextCompactionModel;
             _webAccessCheckBox.Checked = Settings.EnableWebAccess;
             _codeExecutionCheckBox.Checked = Settings.EnableCodeExecution;
             _systemCommandCheckBox.Checked = Settings.EnableSystemCommands;
@@ -8498,6 +8581,8 @@ namespace LocalAIApp
             Settings.KeepChatModelLoadedForOmni = _keepChatModelLoadedForOmniCheckBox.Checked;
             Settings.UseDedicatedConversationTitleModel = _useDedicatedConversationTitleModelCheckBox.Checked;
             Settings.ConversationTitleModelPath = _conversationTitleModelPathTextBox.Text.Trim();
+            Settings.UseDedicatedContextCompactionModel = _useDedicatedContextCompactionModelCheckBox.Checked;
+            Settings.ContextCompactionModelPath = _contextCompactionModelPathTextBox.Text.Trim();
             Settings.EnableWebAccess = _webAccessCheckBox.Checked;
             Settings.EnableCodeExecution = _codeExecutionCheckBox.Checked;
             Settings.EnableSystemCommands = _systemCommandCheckBox.Checked;

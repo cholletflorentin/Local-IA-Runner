@@ -3972,6 +3972,49 @@ class LlamaCppBackend:
         finish_reason = ""
         last_progress_at = time.monotonic()
         saw_reasoning = False
+        content_filter_buffer = ""
+        in_inline_thinking = False
+
+        def emit_visible_content(text, final=False):
+            """Stream only summary text; never expose inline or separate thinking."""
+            nonlocal content_filter_buffer, in_inline_thinking
+            content_filter_buffer += str(text or "")
+            visible_parts = []
+            while content_filter_buffer:
+                lowered = content_filter_buffer.lower()
+                marker = "</think>" if in_inline_thinking else "<think>"
+                marker_index = lowered.find(marker)
+                if marker_index >= 0:
+                    if not in_inline_thinking:
+                        visible_parts.append(content_filter_buffer[:marker_index])
+                    content_filter_buffer = content_filter_buffer[marker_index + len(marker):]
+                    in_inline_thinking = not in_inline_thinking
+                    continue
+
+                if final:
+                    if not in_inline_thinking:
+                        visible_parts.append(content_filter_buffer)
+                    content_filter_buffer = ""
+                    break
+
+                retained_suffix_length = 0
+                max_suffix = min(len(marker) - 1, len(content_filter_buffer))
+                for suffix_length in range(1, max_suffix + 1):
+                    if lowered.endswith(marker[:suffix_length]):
+                        retained_suffix_length = suffix_length
+                safe_end = len(content_filter_buffer) - retained_suffix_length
+                if not in_inline_thinking and safe_end > 0:
+                    visible_parts.append(content_filter_buffer[:safe_end])
+                content_filter_buffer = (
+                    content_filter_buffer[safe_end:]
+                    if retained_suffix_length else ""
+                )
+                break
+
+            visible_text = "".join(visible_parts)
+            if visible_text:
+                self.send({"type": "context_compaction_delta", "content": visible_text})
+
         try:
             connection = self._new_request_connection(
                 timeout=self._remaining_request_time(deadline, "la compaction du contexte")
@@ -4012,7 +4055,9 @@ class LlamaCppBackend:
                 choice = choices[0] if choices and isinstance(choices[0], dict) else {}
                 message = choice.get("message", {}) if isinstance(choice.get("message", {}), dict) else {}
                 finish_reason = str(choice.get("finish_reason") or "")
-                content_parts.append(self._api_text(message.get("content", "")))
+                content = self._api_text(message.get("content", ""))
+                content_parts.append(content)
+                emit_visible_content(content, final=True)
             else:
                 heartbeat_stop = threading.Event()
 
@@ -4068,6 +4113,7 @@ class LlamaCppBackend:
                             content = self._api_text(delta.get("content", ""))
                             if content:
                                 content_parts.append(content)
+                                emit_visible_content(content)
                             if choice.get("finish_reason"):
                                 finish_reason = str(choice["finish_reason"])
 
@@ -4080,6 +4126,7 @@ class LlamaCppBackend:
                                 "content": f"{phase}{label}…"
                             })
                             last_progress_at = now
+                    emit_visible_content("", final=True)
                 finally:
                     heartbeat_stop.set()
                     heartbeat_thread.join(timeout=1)
@@ -4131,16 +4178,38 @@ class LlamaCppBackend:
         return summary
 
     def compact_context(self, model_path, source_messages, previous_summary, ngl=99,
-                        threads=None, context_size=4096, use_mmap=False, timeout=900):
+                        threads=None, context_size=4096, use_mmap=False, timeout=900,
+                        restore_model_path=""):
         """Build a compact, model-generated memory without deleting chat messages."""
         old_timeout = self.max_generation_seconds
         self.max_generation_seconds = max(30, int(timeout or 900))
+        final_summary = ""
+        error_message = ""
+        cancelled = False
+        conversation_model_path = str(restore_model_path or getattr(self, "model_path", "") or "").strip()
         try:
             if self._cancel_requested.is_set():
                 raise InterruptedError("La compaction du contexte a été annulée.")
-            if not self.load_model(model_path, ngl=ngl, threads=threads,
-                                   context_size=context_size, use_mmap=use_mmap):
-                raise RuntimeError("Le modèle de cette conversation n'a pas pu être chargé.")
+            requested_model_path = str(model_path or conversation_model_path).strip()
+            self.send({
+                "type": "context_compaction_progress",
+                "content": "Chargement du modèle choisi pour la compaction…"
+            })
+            loaded = self.load_model(requested_model_path, ngl=ngl, threads=threads,
+                                     context_size=context_size, use_mmap=use_mmap,
+                                     notify_ui=False)
+            if not loaded and conversation_model_path and not self._same_model_path(
+                    requested_model_path, conversation_model_path):
+                self.send({
+                    "type": "context_compaction_progress",
+                    "content": "Le modèle dédié n’a pas pu être chargé; reprise avec le modèle de la conversation…"
+                })
+                loaded = self.load_model(conversation_model_path, ngl=ngl, threads=threads,
+                                         context_size=context_size, use_mmap=use_mmap,
+                                         notify_ui=False)
+                requested_model_path = conversation_model_path
+            if not loaded:
+                raise RuntimeError("Le modèle choisi pour la compaction n'a pas pu être chargé.")
 
             context_size = max(128, int(context_size))
             # Reserve a larger completion budget so reasoning models can think
@@ -4226,23 +4295,54 @@ class LlamaCppBackend:
             final_summary = self._request_context_compaction_summary(
                 "\n\n".join(summaries), output_tokens, segment_label="résumé final"
             )
-            self.send({"type": "context_compaction_complete", "content": final_summary})
         except InterruptedError as exception:
-            self.send({"type": "context_compaction_error", "content": str(exception), "cancelled": True})
+            error_message = str(exception)
+            cancelled = True
         except TimeoutError as exception:
             details = str(exception).strip()
             if details.casefold() in ("timed out", "the read operation timed out"):
                 details = "Le modèle n’a pas terminé la compaction dans le délai configuré."
-            self.send({
-                "type": "context_compaction_error",
-                "content": details or "La compaction du contexte a dépassé le délai configuré.",
-                "cancelled": False
-            })
+            error_message = details or "La compaction du contexte a dépassé le délai configuré."
         except Exception as exception:
-            self.send({"type": "context_compaction_error", "content": str(exception), "cancelled": self._cancel_requested.is_set()})
+            error_message = str(exception)
+            cancelled = self._cancel_requested.is_set()
         finally:
+            if (conversation_model_path and
+                    not self._same_model_path(conversation_model_path, getattr(self, "model_path", ""))):
+                cancellation_was_requested = self._cancel_requested.is_set()
+                if cancellation_was_requested:
+                    self._cancel_requested.clear()
+                try:
+                    self.send({
+                        "type": "context_compaction_progress",
+                        "content": "Rechargement du modèle de la conversation…"
+                    })
+                    restored = self.load_model(
+                        conversation_model_path, ngl=ngl, threads=threads,
+                        context_size=context_size, use_mmap=use_mmap, notify_ui=False
+                    )
+                    if not restored:
+                        restore_error = "Le modèle de la conversation n'a pas pu être rechargé après la compaction."
+                        error_message = (error_message + " " + restore_error).strip()
+                        final_summary = ""
+                except Exception as restore_exception:
+                    error_message = (error_message + " Le modèle de la conversation n'a pas pu être rechargé : "
+                                     + str(restore_exception)).strip()
+                    final_summary = ""
+                finally:
+                    if cancellation_was_requested:
+                        self._cancel_requested.set()
             self.max_generation_seconds = old_timeout
             self.end_generation()
+
+        if final_summary and not error_message:
+            self.send({"type": "context_compaction_complete", "content": final_summary})
+        else:
+            self.send({
+                "type": "context_compaction_error",
+                "content": error_message or "La compaction n'a pas produit de résumé.",
+                "cancelled": cancelled or self._cancel_requested.is_set()
+            })
 
     def _chat_completion_request(self, messages, stream):
         params = getattr(self, "_gen_params", {})
@@ -7694,7 +7794,8 @@ def main():
                               request.get("threads"),
                               request.get("context_size", 4096),
                               request.get("use_mmap", False),
-                              request.get("timeout_seconds", 900)),
+                              request.get("timeout_seconds", 900),
+                              request.get("restore_model_path", "")),
                         daemon=False
                     )
                     t.start()

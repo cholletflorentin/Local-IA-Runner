@@ -43,6 +43,7 @@ namespace LocalAIApp
         private RichTextBox? _compactionLog;
         private string _compactionState = "En attente";
         private int _compactionRunNumber;
+        private bool _compactionStreamStarted;
         private bool _allowClose;
         private int _imageGenerationNumber;
 
@@ -322,6 +323,7 @@ namespace LocalAIApp
                 case "start":
                     _compactionRunNumber++;
                     _compactionLog!.Clear();
+                    _compactionStreamStarted = false;
                     _compactionState = "Préparation";
                     _compactionProgressBar!.Style = ProgressBarStyle.Marquee;
                     _compactionProgressBar.MarqueeAnimationSpeed = 24;
@@ -331,12 +333,37 @@ namespace LocalAIApp
                 case "progress":
                     _compactionState = content.Contains("réflexion", StringComparison.OrdinalIgnoreCase)
                         ? "Réflexion du modèle"
-                        : "Génération du résumé";
+                        : content.Contains("chargement", StringComparison.OrdinalIgnoreCase) ||
+                          content.Contains("rechargement", StringComparison.OrdinalIgnoreCase)
+                            ? "Chargement du modèle"
+                            : "Génération du résumé";
                     SetCompactionStatus(content, ThemeColors.TextSecondary, log: false);
+                    break;
+                case "delta":
+                    _compactionState = "Génération du résumé";
+                    if (_compactionStatusLabel != null && !_compactionStatusLabel.IsDisposed)
+                    {
+                        _compactionStatusLabel.Text = "Le modèle rédige le résumé en direct…";
+                        _compactionStatusLabel.ForeColor = ThemeColors.TextSecondary;
+                    }
+                    if (!string.IsNullOrEmpty(content) && _compactionLog != null && !_compactionLog.IsDisposed)
+                    {
+                        if (!_compactionStreamStarted)
+                        {
+                            AppendText(_compactionLog,
+                                $"[{DateTime.Now:HH:mm:ss}] Résumé généré en direct :\n",
+                                _bodyFont, ThemeColors.TextSecondary);
+                            _compactionStreamStarted = true;
+                        }
+                        AppendText(_compactionLog, content, _bodyFont, ThemeColors.TextPrimary);
+                        ScrollToEnd(_compactionLog);
+                    }
                     break;
                 case "complete":
                     _compactionState = "Terminée";
                     StopCompactionProgress();
+                    if (_compactionStreamStarted && _compactionLog != null && !_compactionLog.IsDisposed)
+                        AppendText(_compactionLog, "\n", _bodyFont, ThemeColors.TextPrimary);
                     SetCompactionStatus(string.IsNullOrWhiteSpace(content) ? "Résumé enregistré." : content,
                         ThemeColors.Success, log: true);
                     break;
