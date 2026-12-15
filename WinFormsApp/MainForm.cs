@@ -64,7 +64,9 @@ namespace LocalAIApp
         private bool _voiceBetaNoticeShown;
         private bool _starterModelPromptShown;
         private bool _starterModelDownloadPending;
+        private bool _huggingFaceUiDownloadPending;
         private bool _starterModelOfferPending;
+        private HuggingFaceDownloadForm? _huggingFaceDownloadForm;
         private bool _isClosing;
         private DateTime _voiceRecordingStartedAt;
         private readonly System.Windows.Forms.Timer _voiceRecordingTimer = new() { Interval = 250 };
@@ -300,6 +302,7 @@ namespace LocalAIApp
             _menuStrip.RestartBackendClicked += OnRestartBackend;
             _menuStrip.SettingsClicked += OnSettings;
             _menuStrip.ImageGeneratorClicked += OnOpenImageGenerator;
+            _menuStrip.DownloadModelClicked += OnOpenHuggingFaceDownloader;
             _menuStrip.ForumClicked += OnOpenForum;
             _menuStrip.SubagentActivityClicked += OnOpenSubagentActivity;
             _menuStrip.CompareModelsClicked += OnOpenModelComparison;
@@ -2446,6 +2449,7 @@ namespace LocalAIApp
                             break;
                         case "huggingface_model_download_progress":
                             MarkGenerationProgress();
+                            _huggingFaceDownloadForm?.SetProgress(msg.Content ?? "Téléchargement du modèle depuis Hugging Face…", msg.Downloaded, msg.TotalBytes);
                             _statusBar.SetStatus(msg.Content ?? "Téléchargement du modèle depuis Hugging Face…", StatusType.Info);
                             break;
                         case "huggingface_model_download_complete":
@@ -2453,7 +2457,9 @@ namespace LocalAIApp
                             MarkGenerationProgress();
                             var downloadedPath = (msg.ModelPath ?? "").Trim();
                             var isStarterDownload = _starterModelDownloadPending;
+                            var isUiDownload = _huggingFaceUiDownloadPending;
                             _starterModelDownloadPending = false;
+                            _huggingFaceUiDownloadPending = false;
                             if (!string.IsNullOrWhiteSpace(downloadedPath))
                             {
                                 var downloadedFolder = Path.GetDirectoryName(downloadedPath) ?? "";
@@ -2473,7 +2479,7 @@ namespace LocalAIApp
                                 ScanModelsFolder();
                             }
 
-                            if (isStarterDownload)
+                            if (isStarterDownload || isUiDownload)
                             {
                                 _generationWatchdog?.Dispose();
                                 _generationWatchdog = null;
@@ -2481,14 +2487,19 @@ namespace LocalAIApp
                                 _isCancellingGeneration = false;
                                 _inputPanel.SetGenerating(false);
                                 _inputPanel.SetCancelling(false);
-                                _statusBar.SetStatus("Modèle de démarrage téléchargé; analyse du dossier…", StatusType.Success);
-                                _chatPanel.AddSystemMessage(
-                                    "Qwen3-0.6B est téléchargé et ajouté à la liste des modèles. Il sera sélectionné comme modèle de texte par défaut.",
-                                    MessageType.Info);
+                                var message = isStarterDownload
+                                    ? "Qwen3-0.6B est téléchargé et ajouté à la liste des modèles. Il sera sélectionné comme modèle de texte par défaut."
+                                    : string.IsNullOrWhiteSpace(downloadedPath)
+                                        ? "Téléchargement Hugging Face terminé."
+                                        : "Modèle téléchargé et ajouté à la liste : " + Path.GetFileName(downloadedPath);
+                                _huggingFaceDownloadForm?.SetCompleted(message, success: true);
+                                _statusBar.SetStatus(isStarterDownload ? "Modèle de démarrage téléchargé; analyse du dossier…" : message, StatusType.Success);
+                                _chatPanel.AddSystemMessage(message, MessageType.Info);
                                 ApplyPendingUpdateWhenIdle();
                             }
                             else
                             {
+                                _huggingFaceDownloadForm?.SetCompleted(msg.Content ?? "Téléchargement Hugging Face terminé.", success: true);
                                 _statusBar.SetStatus(msg.Content ?? "Téléchargement Hugging Face terminé.", StatusType.Success);
                             }
                             break;
@@ -2496,11 +2507,13 @@ namespace LocalAIApp
                         case "huggingface_model_download_error":
                         {
                             var isStarterDownload = _starterModelDownloadPending;
+                            var isUiDownload = _huggingFaceUiDownloadPending;
                             _starterModelDownloadPending = false;
+                            _huggingFaceUiDownloadPending = false;
                             var downloadError = string.IsNullOrWhiteSpace(msg.Content)
                                 ? "Le téléchargement depuis Hugging Face a échoué."
                                 : msg.Content;
-                            if (isStarterDownload)
+                            if (isStarterDownload || isUiDownload)
                             {
                                 _generationWatchdog?.Dispose();
                                 _generationWatchdog = null;
@@ -2508,13 +2521,20 @@ namespace LocalAIApp
                                 _isCancellingGeneration = false;
                                 _inputPanel.SetGenerating(false);
                                 _inputPanel.SetCancelling(false);
-                                _appSettings.StarterModelOfferDismissed = false;
-                                SaveAppSettings();
-                                _statusBar.SetStatus(msg.Cancelled ? "Téléchargement annulé." : downloadError,
+                                if (isStarterDownload)
+                                {
+                                    _appSettings.StarterModelOfferDismissed = false;
+                                    SaveAppSettings();
+                                }
+                                var statusMessage = msg.Cancelled ? "Téléchargement annulé." : downloadError;
+                                _huggingFaceDownloadForm?.SetCompleted(statusMessage, success: false, cancelled: msg.Cancelled);
+                                _statusBar.SetStatus(statusMessage,
                                     msg.Cancelled ? StatusType.Warning : StatusType.Error);
-                                _chatPanel.AddSystemMessage(
-                                    msg.Cancelled ? "Téléchargement du modèle de démarrage annulé." : downloadError,
-                                    msg.Cancelled ? MessageType.Info : MessageType.Error);
+                                if (isStarterDownload || !msg.Cancelled)
+                                    _chatPanel.AddSystemMessage(isStarterDownload && msg.Cancelled
+                                            ? "Téléchargement du modèle de démarrage annulé."
+                                            : statusMessage,
+                                        msg.Cancelled ? MessageType.Info : MessageType.Error);
                                 ApplyPendingUpdateWhenIdle();
                             }
                             else
@@ -3267,6 +3287,7 @@ namespace LocalAIApp
                     reasoning_effort = _appSettings.ReasoningEffort,
                     ultra_lite = _appSettings.UltraLiteMode,
                     enable_web_access = !compareEnabled && !_appSettings.UltraLiteMode && _appSettings.EnableWebAccess,
+                    enable_huggingface_download_tool = !compareEnabled && !_appSettings.UltraLiteMode && _appSettings.EnableHuggingFaceDownloadTool,
                     enable_code_execution = !compareEnabled && !_appSettings.UltraLiteMode && _appSettings.EnableCodeExecution,
                     enable_system_commands = !compareEnabled && !_appSettings.UltraLiteMode && _appSettings.EnableSystemCommands,
                     enable_forum = !compareEnabled && !_appSettings.UltraLiteMode && _appSettings.EnableForum,
@@ -4770,6 +4791,97 @@ namespace LocalAIApp
             _imageGeneratorForm.Show(this);
         }
 
+        private void OnOpenHuggingFaceDownloader(object sender, EventArgs e)
+        {
+            if (_huggingFaceDownloadForm != null && !_huggingFaceDownloadForm.IsDisposed)
+            {
+                _huggingFaceDownloadForm.Activate();
+                return;
+            }
+
+            var downloadFolder = string.IsNullOrWhiteSpace(_modelsFolder)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "LocalIARunner", "Models")
+                : _modelsFolder;
+            _huggingFaceDownloadForm = new HuggingFaceDownloadForm(downloadFolder);
+            _huggingFaceDownloadForm.DownloadRequested += StartUserHuggingFaceDownload;
+            _huggingFaceDownloadForm.CancelRequested += CancelUserHuggingFaceDownload;
+            _huggingFaceDownloadForm.FormClosed += (s, e) =>
+            {
+                if (ReferenceEquals(_huggingFaceDownloadForm, s))
+                    _huggingFaceDownloadForm = null;
+            };
+            _huggingFaceDownloadForm.Show(this);
+        }
+
+        private void StartUserHuggingFaceDownload(string repository, string filename, string revision)
+        {
+            if (!_isPythonReady || _isGenerating || _imageGenerationActive)
+            {
+                _huggingFaceDownloadForm?.SetCompleted(
+                    "Attends la fin de l’activité en cours avant de télécharger un modèle.", false);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(_modelsFolder))
+            {
+                _modelsFolder = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                    "LocalIARunner", "Models");
+                _sidebarPanel.SetModelsFolder(_modelsFolder);
+                SaveModelsFolder();
+            }
+
+            _huggingFaceUiDownloadPending = true;
+            _isGenerating = true;
+            _isCancellingGeneration = false;
+            _generationTimedOut = false;
+            _generationLastProgressTime = DateTime.Now;
+            _inputPanel.SetGenerating(true);
+            _inputPanel.SetCancelling(false);
+            _statusBar.SetStatus("Téléchargement du modèle depuis Hugging Face…", StatusType.Info);
+            _huggingFaceDownloadForm?.SetProgress("Préparation du téléchargement…", null, null);
+
+            var request = JsonConvert.SerializeObject(new
+            {
+                type = "download_huggingface_model",
+                repo_id = repository,
+                filename,
+                revision,
+                models_folder = _modelsFolder
+            });
+            QueuePythonBackendWrite(request, exception =>
+            {
+                if (IsDisposed || Disposing || !IsHandleCreated)
+                    return;
+                BeginInvoke(new Action(() =>
+                {
+                    _huggingFaceUiDownloadPending = false;
+                    _isGenerating = false;
+                    _isCancellingGeneration = false;
+                    _inputPanel.SetGenerating(false);
+                    _inputPanel.SetCancelling(false);
+                    var error = "Impossible de démarrer le téléchargement : " + exception.Message;
+                    _huggingFaceDownloadForm?.SetCompleted(error, false);
+                    _statusBar.SetStatus(error, StatusType.Error);
+                    ApplyPendingUpdateWhenIdle();
+                }));
+            });
+        }
+
+        private void CancelUserHuggingFaceDownload()
+        {
+            if (!_huggingFaceUiDownloadPending || !_isPythonReady)
+                return;
+            _isCancellingGeneration = true;
+            _inputPanel.SetCancelling(true);
+            QueuePythonBackendWrite(JsonConvert.SerializeObject(new { type = "cancel" }), exception =>
+            {
+                if (!IsDisposed && IsHandleCreated)
+                    BeginInvoke(new Action(() =>
+                        _huggingFaceDownloadForm?.SetProgress("Impossible d’annuler le téléchargement : " + exception.Message, null, null)));
+            });
+        }
+
         private void OnOpenForum(object sender, EventArgs e)
         {
             if (_forumForm != null && !_forumForm.IsDisposed)
@@ -5568,6 +5680,7 @@ namespace LocalAIApp
         public string ContextCompactionModelPath { get; set; } = "";
         public bool UltraLiteMode { get; set; } = false;
         public bool EnableWebAccess { get; set; } = true;
+        public bool EnableHuggingFaceDownloadTool { get; set; } = false;
         public bool EnableCodeExecution { get; set; } = false;
         public bool EnableSystemCommands { get; set; } = false;
         public bool UseDiskForImageMemory { get; set; } = false;
@@ -7586,6 +7699,7 @@ namespace LocalAIApp
         public event EventHandler ExitClicked;
         public event EventHandler SettingsClicked;
         public event EventHandler ImageGeneratorClicked;
+        public event EventHandler? DownloadModelClicked;
         public event EventHandler? ForumClicked;
         public event EventHandler? SubagentActivityClicked;
         public event EventHandler? CompareModelsClicked;
@@ -7614,6 +7728,7 @@ namespace LocalAIApp
             toolsMenu.DropDownItems.Add(CreateItem("Redemarrer le backend IA", null, (s, e) => RestartBackendClicked?.Invoke(this, e)));
             toolsMenu.DropDownItems.Add(new ToolStripSeparator());
             toolsMenu.DropDownItems.Add(CreateItem("Générer une image…", null, (s, e) => ImageGeneratorClicked?.Invoke(this, e)));
+            toolsMenu.DropDownItems.Add(CreateItem("Télécharger un modèle Hugging Face…", null, (s, e) => DownloadModelClicked?.Invoke(this, e)));
             toolsMenu.DropDownItems.Add(CreateItem("Forum des IA…", null, (s, e) => ForumClicked?.Invoke(this, e)));
             toolsMenu.DropDownItems.Add(CreateItem("Suivi des tâches IA…", null, (s, e) => SubagentActivityClicked?.Invoke(this, e)));
             toolsMenu.DropDownItems.Add(CreateItem("Comparer deux modèles…", null, (s, e) => CompareModelsClicked?.Invoke(this, e)));
@@ -7785,6 +7900,7 @@ namespace LocalAIApp
         private ModernTextBox _contextCompactionModelPathTextBox = null!;
         private Control _contextCompactionModelPicker = null!;
         private CheckBox _webAccessCheckBox = null!;
+        private CheckBox _huggingFaceDownloadToolCheckBox = null!;
         private CheckBox _codeExecutionCheckBox = null!;
         private CheckBox _systemCommandCheckBox = null!;
         private CheckBox _forumEnabledCheckBox = null!;
@@ -7847,6 +7963,7 @@ namespace LocalAIApp
                 ContextCompactionModelPath = currentSettings.ContextCompactionModelPath ?? "",
                 UltraLiteMode = currentSettings.UltraLiteMode,
                 EnableWebAccess = currentSettings.EnableWebAccess,
+                EnableHuggingFaceDownloadTool = currentSettings.EnableHuggingFaceDownloadTool,
                 EnableCodeExecution = currentSettings.EnableCodeExecution,
                 EnableSystemCommands = currentSettings.EnableSystemCommands,
                 UseDiskForImageMemory = currentSettings.UseDiskForImageMemory,
@@ -8209,6 +8326,19 @@ namespace LocalAIApp
                 "Recherche DuckDuckGo et pages web",
                 "Autorise le modèle à chercher sur DuckDuckGo et à lire des pages publiques quand il en a besoin.",
                 _webAccessCheckBox));
+
+            _huggingFaceDownloadToolCheckBox = new CheckBox
+            {
+                Text = "Autoriser",
+                AutoSize = true,
+                ForeColor = ThemeColors.TextPrimary,
+                BackColor = ThemeColors.Surface,
+                FlatStyle = FlatStyle.Flat
+            };
+            content.Controls.Add(CreateSettingCard(
+                "Téléchargement Hugging Face par le modèle",
+                "Désactivé par défaut. Autorise le modèle à appeler download_huggingface_model pour télécharger un fichier GGUF public. Ce réglage est indépendant de la recherche Web. Le téléchargement reste disponible dans Outils même si ce réglage est désactivé.",
+                _huggingFaceDownloadToolCheckBox));
 
             _codeExecutionCheckBox = new CheckBox
             {
@@ -8793,6 +8923,7 @@ namespace LocalAIApp
             _contextCompactionModelPathTextBox.Text = Settings.ContextCompactionModelPath ?? "";
             _contextCompactionModelPicker.Enabled = Settings.UseDedicatedContextCompactionModel;
             _webAccessCheckBox.Checked = Settings.EnableWebAccess;
+            _huggingFaceDownloadToolCheckBox.Checked = Settings.EnableHuggingFaceDownloadTool;
             _codeExecutionCheckBox.Checked = Settings.EnableCodeExecution;
             _systemCommandCheckBox.Checked = Settings.EnableSystemCommands;
             _forumEnabledCheckBox.Checked = Settings.EnableForum;
@@ -8854,6 +8985,7 @@ namespace LocalAIApp
             Settings.UseDedicatedContextCompactionModel = _useDedicatedContextCompactionModelCheckBox.Checked;
             Settings.ContextCompactionModelPath = _contextCompactionModelPathTextBox.Text.Trim();
             Settings.EnableWebAccess = _webAccessCheckBox.Checked;
+            Settings.EnableHuggingFaceDownloadTool = _huggingFaceDownloadToolCheckBox.Checked;
             Settings.EnableCodeExecution = _codeExecutionCheckBox.Checked;
             Settings.EnableSystemCommands = _systemCommandCheckBox.Checked;
             Settings.EnableForum = _forumEnabledCheckBox.Checked;

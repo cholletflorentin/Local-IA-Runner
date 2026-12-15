@@ -2720,7 +2720,8 @@ class LlamaCppBackend:
                  enable_system_commands=False, use_disk_for_image_memory=False,
                  image_engine_memory_limit_gb=4, image_minimum_free_disk_gb=5,
                  default_omni_model_path=None, keep_chat_model_loaded_for_omni=False,
-                 conversation_title_model_path=None, models_folder=None):
+                 conversation_title_model_path=None, models_folder=None,
+                 enable_huggingface_download_tool=False):
         """Generate through the persistent server; weights stay loaded between turns."""
         try:
             try:
@@ -2934,7 +2935,8 @@ class LlamaCppBackend:
             if (self._enabled_tool_names(
                     bool(enable_web_access), bool(enable_code_execution),
                     enable_image_generation, bool(enable_forum),
-                    bool(enable_system_commands), image_analysis_enabled)
+                    bool(enable_system_commands), image_analysis_enabled,
+                    bool(enable_huggingface_download_tool))
                     or enable_subagents or goal_mode):
                 self._generate_with_tools(
                     prompt,
@@ -2954,6 +2956,7 @@ class LlamaCppBackend:
                     attachments=model_attachments,
                     use_disk_for_image_memory=bool(use_disk_for_image_memory),
                     enable_image_analysis=image_analysis_enabled,
+                    enable_huggingface_download=bool(enable_huggingface_download_tool),
                     enable_subagent_image_analysis=enable_subagent_image_analysis,
                     default_omni_model_path=omni_model_path,
                     keep_chat_model_loaded_for_omni=bool(keep_chat_model_loaded_for_omni),
@@ -2980,7 +2983,8 @@ class LlamaCppBackend:
                         "image_minimum_free_disk_gb": self.image_minimum_free_disk_gb,
                         "default_omni_model_path": omni_model_path,
                         "keep_chat_model_loaded_for_omni": bool(keep_chat_model_loaded_for_omni),
-                        "models_folder": str(models_folder or "")
+                        "models_folder": str(models_folder or ""),
+                        "enable_huggingface_download_tool": bool(enable_huggingface_download_tool)
                     }
                 )
             elif stream:
@@ -4670,9 +4674,10 @@ class LlamaCppBackend:
     @staticmethod
     def _enabled_tool_names(allow_web_access, allow_code_execution,
                             allow_image_generation, allow_forum,
-                            allow_system_commands=False, allow_image_analysis=False):
+                            allow_system_commands=False, allow_image_analysis=False,
+                            allow_huggingface_download=False):
         enabled = {"list_local_models"}
-        if allow_web_access:
+        if allow_huggingface_download:
             enabled.add("download_huggingface_model")
         if allow_image_analysis:
             enabled.add("analyze_image")
@@ -4695,16 +4700,20 @@ class LlamaCppBackend:
                            available_subagent_models=None, tool_allowlist=None,
                            available_subagent_tools=None,
                            allow_system_commands=False,
-                           allow_image_analysis=False, vision_attachments=None):
+                            allow_image_analysis=False, vision_attachments=None,
+                            allow_huggingface_download=False):
         tools = []
         tools.append(
             "list_local_models : affiche les modèles de texte locaux. Utilise-le si l'utilisateur demande les modèles ou si tu dois choisir un sous-agent. Recopie exactement le chemin retourné. offset et limit sont des nombres; limit vaut 1 à 100.\n"
             '<list_local_models>{"offset":0,"limit":20}</list_local_models>'
         )
+        if allow_huggingface_download:
+            tools.append(
+                'download_huggingface_model : télécharge un fichier GGUF public depuis Hugging Face dans le dossier de modèles de l’application. Indique repo_id au format "auteur/dépôt" et filename avec le nom exact du fichier .gguf; revision est facultatif et vaut main par défaut. Le résultat donne le chemin local exact. Le téléchargement est limité à un fichier GGUF à la fois et ne remplace jamais un fichier existant. Cet outil est indépendant de la recherche Web.\n'
+                '<download_huggingface_model>{"repo_id":"bartowski/Qwen_Qwen3-0.6B-GGUF","filename":"Qwen3-0.6B-Q4_K_M.gguf"}</download_huggingface_model>'
+            )
         if allow_web_access:
             tools.extend((
-                'download_huggingface_model : télécharge un fichier GGUF public depuis Hugging Face dans le dossier de modèles de l’application. Indique repo_id au format "auteur/dépôt" et filename avec le nom exact du fichier .gguf; revision est facultatif et vaut main par défaut. Le résultat donne le chemin local exact. Le téléchargement est limité à un fichier GGUF à la fois et ne remplace jamais un fichier existant.\n'
-                '<download_huggingface_model>{"repo_id":"bartowski/Qwen_Qwen3-0.6B-GGUF","filename":"Qwen3-0.6B-Q4_K_M.gguf"}</download_huggingface_model>',
                 'web_search : cherche une information récente ou externe. query est une courte question ou quelques mots. Renvoie jusqu’à 3 résultats avec titre, URL et extrait.\n<web_search>{"query":"question précise"}</web_search>',
                 'browse_url : lit le texte d’une page web publique. Reprends l’URL complète d’un résultat web; url commence par http:// ou https://. Les adresses locales ne sont pas acceptées.\n<browse_url>{"url":"https://example.com/page"}</browse_url>'
             ))
@@ -5735,7 +5744,7 @@ class LlamaCppBackend:
                              enable_system_commands=False, use_disk_for_image_memory=False,
                              enable_image_analysis=False, enable_subagent_image_analysis=False,
                              default_omni_model_path=None, keep_chat_model_loaded_for_omni=False,
-                             vision_attachments=None):
+                             vision_attachments=None, enable_huggingface_download=False):
         messages = self._build_messages(history, prompt, attachments)
         task_message = messages[-1]
         base_system_prompt = ""
@@ -5743,7 +5752,7 @@ class LlamaCppBackend:
             base_system_prompt = str(messages[0].get("content", ""))
         enabled_tool_names = self._enabled_tool_names(
             enable_web_access, enable_code_execution, enable_image_generation, enable_forum,
-            enable_system_commands, enable_image_analysis
+            enable_system_commands, enable_image_analysis, enable_huggingface_download
         )
         if enable_subagents:
             enabled_tool_names.update(("spawn_subagent", "subagent_forum_search"))
@@ -5762,7 +5771,8 @@ class LlamaCppBackend:
             available_subagent_tools=available_subagent_tools,
             allow_system_commands=enable_system_commands,
             allow_image_analysis=enable_image_analysis,
-            vision_attachments=vision_attachments
+            vision_attachments=vision_attachments,
+            allow_huggingface_download=enable_huggingface_download
         )
         if messages and messages[0].get("role") == "system":
             messages[0]["content"] += tool_instructions
@@ -6919,7 +6929,8 @@ class LlamaCppBackend:
             if name == "browse_url" and enable_web_access:
                 url = str(arguments.get("url", "")).strip()
                 return self._read_web_page(url)
-            if name == "download_huggingface_model" and enable_web_access:
+            if name == "download_huggingface_model" and bool(
+                    (model_settings or {}).get("enable_huggingface_download_tool", False)):
                 return self._download_model_from_huggingface(
                     arguments,
                     (model_settings or {}).get("models_folder", "")
@@ -8001,6 +8012,7 @@ def main():
                 keep_chat_model_loaded_for_omni = request.get("keep_chat_model_loaded_for_omni", False)
                 conversation_title_model_path = request.get("conversation_title_model_path", "")
                 models_folder = request.get("models_folder", "")
+                enable_huggingface_download_tool = request.get("enable_huggingface_download_tool", False)
 
                 if not backend.begin_generation():
                     backend.send({"type": "error", "content": "Une generation est deja en cours."})
@@ -8024,7 +8036,7 @@ def main():
                                use_disk_for_image_memory, image_engine_memory_limit_gb,
                                image_minimum_free_disk_gb, default_omni_model_path,
                                 keep_chat_model_loaded_for_omni, conversation_title_model_path,
-                                models_folder),
+                                 models_folder, enable_huggingface_download_tool),
                         daemon=False  # Non-daemon so we can wait
                     )
                     t.start()
