@@ -262,7 +262,12 @@ if (-not $sdRelease) {
 }
 
 if (-not $sdRelease) {
-    $releaseLookupDetails = if ($sdApiError) { " Réponse de l’API GitHub : $sdApiError" } else { ' L’API a répondu, mais aucune des 20 dernières releases ne contient la paire d’archives Windows x64 Vulkan et CPU attendue.' }
+    if ($sdApiError) {
+        $releaseLookupDetails = " Réponse de l'API GitHub : $sdApiError"
+    }
+    else {
+        $releaseLookupDetails = " L'API a répondu, mais aucune des 20 dernières releases ne contient la paire d'archives Windows x64 Vulkan et CPU attendue."
+    }
     throw "Aucune release ou paire de moteurs stable-diffusion.cpp Windows x64 Vulkan et CPU en cache n'a été trouvée.$releaseLookupDetails"
 }
 
