@@ -196,9 +196,16 @@ Write-Host '[5/7] Téléchargement et vérification des moteurs stable-diffusion
 $sdReleases = @()
 $sdApiError = $null
 try {
+    $sdApiHeaders = @{
+        'User-Agent' = 'LocalIARunner-build'
+        'Accept' = 'application/vnd.github+json'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+        $sdApiHeaders.Authorization = "Bearer $env:GH_TOKEN"
+    }
     $sdReleases = Invoke-RestMethod `
         -Uri 'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=20' `
-        -Headers @{ 'User-Agent' = 'LocalIARunner-build'; 'Accept' = 'application/vnd.github+json' }
+        -Headers $sdApiHeaders
 }
 catch {
     $sdApiError = $_.Exception.Message
@@ -255,7 +262,8 @@ if (-not $sdRelease) {
 }
 
 if (-not $sdRelease) {
-    throw "Aucune release ou paire de moteurs stable-diffusion.cpp Windows x64 Vulkan et CPU en cache n'a été trouvée."
+    $releaseLookupDetails = if ($sdApiError) { " Réponse de l’API GitHub : $sdApiError" } else { ' L’API a répondu, mais aucune des 20 dernières releases ne contient la paire d’archives Windows x64 Vulkan et CPU attendue.' }
+    throw "Aucune release ou paire de moteurs stable-diffusion.cpp Windows x64 Vulkan et CPU en cache n'a été trouvée.$releaseLookupDetails"
 }
 
 $sdRoot = Join-Path $stageDir 'stable-diffusion.cpp'
