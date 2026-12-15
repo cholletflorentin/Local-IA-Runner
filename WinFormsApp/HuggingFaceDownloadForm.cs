@@ -22,7 +22,7 @@ namespace LocalAIApp
         private readonly TabControl _tabs;
         private readonly TextBox _searchTextBox;
         private readonly Button _searchButton;
-        private readonly ListView _modelList;
+        private readonly ListBox _modelList;
         private readonly ComboBox _fileComboBox;
         private readonly Label _selectedModelLabel;
         private readonly Label _catalogStatusLabel;
@@ -50,8 +50,8 @@ namespace LocalAIApp
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96f, 96f);
-            MinimumSize = new Size(760, 570);
-            Size = new Size(900, 690);
+            MinimumSize = new Size(800, 620);
+            Size = new Size(980, 740);
             BackColor = ThemeColors.Background;
             ForeColor = ThemeColors.TextPrimary;
             Font = new Font("Segoe UI", 9.5f);
@@ -68,24 +68,19 @@ namespace LocalAIApp
                 }
             };
 
-            _modelList = new ListView
+            _modelList = new ListBox
             {
                 Dock = DockStyle.Fill,
-                View = View.Details,
-                FullRowSelect = true,
-                MultiSelect = false,
-                HideSelection = false,
-                GridLines = false,
-                BorderStyle = BorderStyle.FixedSingle,
-                BackColor = ThemeColors.CodeBackground,
+                DrawMode = DrawMode.OwnerDrawFixed,
+                ItemHeight = 60,
+                IntegralHeight = false,
+                SelectionMode = SelectionMode.One,
+                BorderStyle = BorderStyle.None,
+                BackColor = ThemeColors.Surface,
                 ForeColor = ThemeColors.TextPrimary,
-                Font = new Font("Segoe UI", 9.5f),
-                HeaderStyle = ColumnHeaderStyle.Nonclickable
+                Font = new Font("Segoe UI", 9.5f)
             };
-            _modelList.Columns.Add("Modèle public", 510);
-            _modelList.Columns.Add("Téléchargements", 120, HorizontalAlignment.Right);
-            _modelList.Columns.Add("Likes", 75, HorizontalAlignment.Right);
-            _modelList.ClientSizeChanged += (_, _) => AdjustModelColumns();
+            _modelList.DrawItem += DrawCatalogModel;
             _modelList.SelectedIndexChanged += async (_, _) => await LoadSelectedModelFilesAsync();
 
             _fileComboBox = new ComboBox
@@ -169,11 +164,31 @@ namespace LocalAIApp
             var title = new Label
             {
                 Dock = DockStyle.Fill,
-                Text = "Catalogue de modèles GGUF",
-                Font = new Font("Segoe UI Semibold", 16f),
+                Text = "Catalogue de modèles",
+                Font = new Font("Segoe UI Semibold", 17f),
                 ForeColor = ThemeColors.TextPrimary,
                 TextAlign = ContentAlignment.MiddleLeft
             };
+
+            var header = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = ThemeColors.Background,
+                Margin = new Padding(0)
+            };
+            header.RowStyles.Add(new RowStyle(SizeType.Absolute, 33));
+            header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            header.Controls.Add(title, 0, 0);
+            header.Controls.Add(new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "Parcours les dépôts GGUF publics et choisis la quantification adaptée à ta machine.",
+                ForeColor = ThemeColors.TextMuted,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            }, 0, 1);
 
             var root = new TableLayoutPanel
             {
@@ -183,13 +198,13 @@ namespace LocalAIApp
                 Padding = new Padding(18, 12, 18, 12),
                 BackColor = ThemeColors.Background
             };
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
-            root.Controls.Add(title, 0, 0);
+            root.Controls.Add(header, 0, 0);
             root.Controls.Add(_tabs, 0, 1);
             root.Controls.Add(CreateField("Dossier d’enregistrement", _folderLabel), 0, 2);
             root.Controls.Add(_progressBar, 0, 3);
@@ -286,31 +301,56 @@ namespace LocalAIApp
                 RowCount = 5,
                 BackColor = ThemeColors.Background
             };
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 108));
 
             var searchRow = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 2,
                 RowCount = 1,
-                BackColor = ThemeColors.Background
+                BackColor = ThemeColors.Background,
+                Margin = new Padding(0, 2, 0, 2)
             };
             searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
+            searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 128));
             searchRow.Controls.Add(_searchTextBox, 0, 0);
             searchRow.Controls.Add(_searchButton, 1, 0);
 
-            var hint = new Label
+            var suggestions = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                Text = "GGUF publics à fichier unique, triés par popularité. Choisis un modèle puis sa quantification.",
-                ForeColor = ThemeColors.TextMuted,
-                TextAlign = ContentAlignment.MiddleLeft
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                BackColor = ThemeColors.Background,
+                Padding = new Padding(0, 2, 0, 0),
+                Margin = new Padding(0)
             };
+            suggestions.Controls.Add(new Label
+            {
+                Text = "Suggestions :",
+                AutoSize = true,
+                ForeColor = ThemeColors.TextMuted,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Margin = new Padding(0, 5, 10, 0)
+            });
+            foreach (var term in new[] { "Qwen", "Llama", "Mistral", "Gemma" })
+            {
+                var suggestion = CreateButton(term, ThemeColors.Surface, ThemeColors.SurfaceHover);
+                suggestion.MinimumSize = new Size(76, 28);
+                suggestion.Height = 28;
+                suggestion.Margin = new Padding(0, 0, 8, 0);
+                suggestion.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+                suggestion.Click += async (_, _) =>
+                {
+                    _searchTextBox.Text = term;
+                    await SearchCatalogAsync();
+                };
+                suggestions.Controls.Add(suggestion);
+            }
 
             var selection = new TableLayoutPanel
             {
@@ -320,14 +360,29 @@ namespace LocalAIApp
                 BackColor = ThemeColors.Background,
                 Padding = new Padding(0, 4, 0, 0)
             };
-            selection.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            selection.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
             selection.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             selection.Controls.Add(_selectedModelLabel, 0, 0);
             selection.Controls.Add(CreateField("Fichier GGUF (les projecteurs mmproj sont masqués)", _fileComboBox), 0, 1);
 
             layout.Controls.Add(searchRow, 0, 0);
-            layout.Controls.Add(hint, 0, 1);
-            layout.Controls.Add(_modelList, 0, 2);
+            layout.Controls.Add(suggestions, 0, 1);
+            var listFrame = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = ThemeColors.Border,
+                Padding = new Padding(1),
+                Margin = new Padding(0, 3, 0, 3)
+            };
+            var listSurface = new Panel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = ThemeColors.Surface,
+                Padding = new Padding(3)
+            };
+            listSurface.Controls.Add(_modelList);
+            listFrame.Controls.Add(listSurface);
+            layout.Controls.Add(listFrame, 0, 2);
             layout.Controls.Add(_catalogStatusLabel, 0, 3);
             layout.Controls.Add(selection, 0, 4);
             page.Controls.Add(layout);
@@ -408,16 +463,12 @@ namespace LocalAIApp
 
                     var downloads = ReadLong(item["downloads"]);
                     var likes = ReadLong(item["likes"]);
-                    var row = new ListViewItem(id);
-                    row.SubItems.Add(FormatCount(downloads));
-                    row.SubItems.Add(FormatCount(likes));
-                    row.Tag = id;
-                    _modelList.Items.Add(row);
+                    _modelList.Items.Add(new CatalogModel(id, downloads, likes));
                 }
 
                 _catalogStatusLabel.Text = _modelList.Items.Count == 0
                     ? "Aucun modèle GGUF trouvé. Essaie un autre nom ou utilise la saisie manuelle."
-                    : $"{_modelList.Items.Count} modèles trouvés. Sélectionne-en un pour afficher les fichiers disponibles.";
+                    : $"{_modelList.Items.Count} modèles · triés par popularité. Sélectionne un dépôt pour voir ses quantifications.";
                 _catalogStatusLabel.ForeColor = ThemeColors.TextMuted;
             }
             catch (OperationCanceledException)
@@ -439,12 +490,10 @@ namespace LocalAIApp
 
         private async Task LoadSelectedModelFilesAsync()
         {
-            if (_modelList.SelectedItems.Count == 0 || _isDownloading || IsDisposed)
+            if (_modelList.SelectedItem is not CatalogModel selectedModel || _isDownloading || IsDisposed)
                 return;
 
-            var repository = _modelList.SelectedItems[0].Tag as string;
-            if (string.IsNullOrWhiteSpace(repository))
-                return;
+            var repository = selectedModel.Id;
 
             _fileRequest?.Cancel();
             _fileRequest?.Dispose();
@@ -533,12 +582,12 @@ namespace LocalAIApp
             string revision;
             if (_tabs.SelectedIndex == 0)
             {
-                if (_modelList.SelectedItems.Count == 0 || _fileComboBox.SelectedItem is not HubFile selectedFile)
+                if (_modelList.SelectedItem is not CatalogModel selectedModel || _fileComboBox.SelectedItem is not HubFile selectedFile)
                 {
                     SetCompleted("Choisis un modèle dans le catalogue, puis un fichier GGUF.", false);
                     return;
                 }
-                repository = _modelList.SelectedItems[0].Tag as string ?? string.Empty;
+                repository = selectedModel.Id;
                 filename = selectedFile.Name;
                 revision = "main";
             }
@@ -725,13 +774,43 @@ namespace LocalAIApp
             exception.ErrorCode == 11001 || exception.SocketErrorCode == SocketError.HostNotFound ||
             exception.SocketErrorCode == SocketError.NoData;
 
-        private void AdjustModelColumns()
+        private void DrawCatalogModel(object? sender, DrawItemEventArgs e)
         {
-            if (_modelList.Columns.Count < 3)
+            e.DrawBackground();
+            if (e.Index < 0 || e.Index >= _modelList.Items.Count ||
+                _modelList.Items[e.Index] is not CatalogModel model)
                 return;
-            _modelList.Columns[0].Width = Math.Max(260, _modelList.ClientSize.Width - 210);
-            _modelList.Columns[1].Width = 135;
-            _modelList.Columns[2].Width = 70;
+
+            var graphics = e.Graphics;
+            var bounds = e.Bounds;
+            var selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            var row = Rectangle.Inflate(bounds, -4, -3);
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var background = new SolidBrush(selected ? ThemeColors.UserBubble : ThemeColors.Surface))
+                graphics.FillRectangle(background, row);
+            if (selected)
+            {
+                using var accent = new SolidBrush(ThemeColors.Primary);
+                graphics.FillRectangle(accent, row.Left, row.Top + 7, 3, Math.Max(1, row.Height - 14));
+            }
+
+            var left = row.Left + 14;
+            var right = row.Right - 12;
+            var textWidth = Math.Max(80, row.Width - 280);
+            using var modelFont = new Font(Font.FontFamily, 9.5f, FontStyle.Bold);
+            using var detailFont = new Font(Font.FontFamily, 8.25f, FontStyle.Regular);
+            var modelBounds = new Rectangle(left, row.Top + 8, textWidth, 21);
+            TextRenderer.DrawText(graphics, model.Id, modelFont, modelBounds, ThemeColors.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(graphics, "Dépôt GGUF public", detailFont,
+                new Rectangle(left, row.Top + 31, textWidth, 18), ThemeColors.TextMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            var metrics = $"{FormatCount(model.Downloads)} téléchargements   ·   {FormatCount(model.Likes)} j’aime";
+            TextRenderer.DrawText(graphics, metrics, detailFont,
+                new Rectangle(Math.Max(left + 80, right - 230), row.Top + 23, 218, 22), ThemeColors.TextSecondary,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            e.DrawFocusRectangle();
         }
 
         private static string GetModelInfoUrl(string repository)
@@ -820,6 +899,20 @@ namespace LocalAIApp
             button.FlatAppearance.MouseOverBackColor = hover;
             button.FlatAppearance.BorderColor = ThemeColors.Border;
             return button;
+        }
+
+        private sealed class CatalogModel
+        {
+            public string Id { get; }
+            public long Downloads { get; }
+            public long Likes { get; }
+
+            public CatalogModel(string id, long downloads, long likes)
+            {
+                Id = id;
+                Downloads = downloads;
+                Likes = likes;
+            }
         }
 
         private sealed class HubFile

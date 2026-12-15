@@ -46,8 +46,8 @@ namespace LocalAIApp
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96f, 96f);
-            Size = new Size(1120, 780);
-            MinimumSize = new Size(850, 620);
+            Size = new Size(1040, 720);
+            MinimumSize = new Size(820, 620);
             BackColor = ThemeColors.Background;
             ForeColor = ThemeColors.TextPrimary;
             Font = new Font("Segoe UI", 9.5f);
@@ -57,8 +57,8 @@ namespace LocalAIApp
             _modelB.DropDownStyle = ComboBoxStyle.DropDownList;
             _modelA.DisplayMember = nameof(LocalModelInfo.Name);
             _modelB.DisplayMember = nameof(LocalModelInfo.Name);
-            _modelA.Width = 360;
-            _modelB.Width = 360;
+            _modelA.Dock = DockStyle.Fill;
+            _modelB.Dock = DockStyle.Fill;
             _modelA.Font = Font;
             _modelB.Font = Font;
 
@@ -79,21 +79,23 @@ namespace LocalAIApp
                 Padding = new Padding(16),
                 BackColor = ThemeColors.Background
             };
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 144));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
 
-            var modelsPanel = new FlowLayoutPanel
+            var modelsPanel = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false,
-                Padding = new Padding(0, 1, 0, 0),
+                ColumnCount = 2,
+                RowCount = 1,
+                Padding = new Padding(0, 2, 0, 2),
                 BackColor = ThemeColors.Background
             };
-            modelsPanel.Controls.Add(CreateModelSelector("Modèle A", _modelA));
-            modelsPanel.Controls.Add(CreateModelSelector("Modèle B", _modelB));
+            modelsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            modelsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            modelsPanel.Controls.Add(CreateModelSelector("Modèle A", _modelA), 0, 0);
+            modelsPanel.Controls.Add(CreateModelSelector("Modèle B", _modelB), 1, 0);
             root.Controls.Add(modelsPanel, 0, 0);
 
             var promptPanel = new TableLayoutPanel
@@ -379,22 +381,27 @@ namespace LocalAIApp
 
         private static Control CreateModelSelector(string title, ComboBox selector)
         {
-            var panel = new FlowLayoutPanel
+            var panel = new TableLayoutPanel
             {
-                AutoSize = true,
-                FlowDirection = FlowDirection.TopDown,
-                WrapContents = false,
-                Margin = new Padding(0, 0, 20, 0),
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                Margin = new Padding(0, 0, 14, 0),
+                Padding = new Padding(0),
                 BackColor = ThemeColors.Background
             };
+            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             panel.Controls.Add(new Label
             {
                 Text = title,
-                AutoSize = true,
+                Dock = DockStyle.Fill,
                 ForeColor = ThemeColors.TextSecondary,
-                Margin = new Padding(0, 0, 0, 2)
-            });
-            panel.Controls.Add(selector);
+                TextAlign = ContentAlignment.MiddleLeft,
+                Margin = new Padding(0, 0, 0, 3)
+            }, 0, 0);
+            selector.Margin = new Padding(0);
+            panel.Controls.Add(selector, 0, 1);
             return panel;
         }
 
@@ -430,4 +437,5 @@ namespace LocalAIApp
         }
     }
 }
+
 
