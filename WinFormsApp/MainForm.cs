@@ -321,6 +321,7 @@ namespace LocalAIApp
                 _inputPanel.SetGoalModeEnabled(!_appSettings.UltraLiteMode);
                 _inputPanel.SetShowGenerationSpeed(_appSettings.ShowGenerationSpeed);
                 UpdateChatSpeechCapability();
+                ApplyVoiceConversationMode();
                 ThemeColors.SetDarkMode(_appSettings.DarkMode);
                 UpdateTheme();
                 LoadSavedModelsFolder();

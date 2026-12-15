@@ -87,7 +87,7 @@ Les outils web, code, génération d'images et analyse visuelle sont décrits da
 
 Dans **Outils / Paramètres / Outils et accès**, **Commandes système directes** est désactivé par défaut. Une fois autorisé, `run_system_command` lance un programme avec les droits Windows de l'utilisateur; son dossier de départ est limité au dossier de travail et un délai maximal s'applique. Cette permission est séparée de l'exécution Python. Un script Python autorisé peut lui aussi lancer des commandes système.
 
-Pour télécharger un modèle manuellement, ouvrez **Outils > Télécharger un modèle Hugging Face…**. Saisissez le dépôt public et le nom exact du fichier `.gguf`, par exemple `bartowski/Qwen_Qwen3-0.6B-GGUF` et `Qwen3-0.6B-Q4_K_M.gguf`. Le téléchargement est enregistré dans le dossier de modèles configuré (ou dans `Documents/LocalIARunner/Models`), sa progression est affichée et le fichier est ajouté à la liste des modèles sans remplacer un fichier existant.
+Pour télécharger un modèle, ouvrez **Outils > Télécharger un modèle Hugging Face…**. L’onglet **Catalogue** recherche les dépôts GGUF publics Hugging Face par popularité; sélectionnez un dépôt puis une quantification `.gguf`. Les modèles répartis en plusieurs fragments ne sont pas proposés, car le téléchargeur actuel prend un seul fichier à la fois. L’onglet **Saisie manuelle** permet aussi d’entrer un dépôt et un fichier directement. Les fichiers privés ou protégés par une licence demandant une connexion ne sont pas pris en charge. Le téléchargement est enregistré dans le dossier de modèles configuré (ou dans `Documents/LocalIARunner/Models`), sa progression est affichée et le fichier est ajouté à la liste des modèles sans remplacer un fichier existant.
 
 Le modèle de conversation peut aussi télécharger un GGUF public avec l'outil `download_huggingface_model`. Activez séparément **Paramètres > Outils et accès > Téléchargement Hugging Face par le modèle** pour l'autoriser. Ce réglage est désactivé par défaut et indépendant de **Recherche DuckDuckGo et pages web**. Les téléchargements sont arrêtés s'ils ne peuvent pas conserver au moins 512 Mio d'espace disque libre. Cette fonction télécharge les fichiers GGUF du modèle; elle ne charge pas les modèles Safetensors.
 
@@ -95,7 +95,7 @@ Si le téléchargement échoue avec **WinError 11001**, le nom DNS de l'hôte af
 
 Au premier démarrage sans modèle de texte détecté, l'application propose facultativement Qwen3-0.6B en Q4_K_M ou Q6_K. Tu peux passer cette étape; si tu acceptes, le modèle est téléchargé depuis le dépôt [bartowski sur Hugging Face](https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF), puis ajouté à la liste des modèles locaux.
 
-Les fonctions de discussion vocale et de lecture audio peuvent être désactivées dans **Outils / Paramètres / Discussion vocale**. Elles sont activées par défaut et signalées comme bêta à leur première utilisation.
+Les fonctions de discussion vocale et de lecture audio peuvent être désactivées dans **Outils / Paramètres / Discussion vocale**. Elles sont activées par défaut et signalées comme bêta à leur première utilisation. Le réglage est conservé au redémarrage et les commandes vocales restent masquées quand cette option est désactivée.
 
 ### Forum partagé des IA
 

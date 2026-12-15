@@ -2,13 +2,27 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
+using Newtonsoft.Json.Linq;
 
 namespace LocalAIApp
 {
     public sealed class HuggingFaceDownloadForm : Form
     {
+        private static readonly HttpClient HubClient = CreateHubClient();
+
+        private readonly TabControl _tabs;
+        private readonly TextBox _searchTextBox;
+        private readonly Button _searchButton;
+        private readonly ListView _modelList;
+        private readonly ComboBox _fileComboBox;
+        private readonly Label _selectedModelLabel;
+        private readonly Label _catalogStatusLabel;
         private readonly TextBox _repositoryTextBox;
         private readonly TextBox _filenameTextBox;
         private readonly TextBox _revisionTextBox;
@@ -17,21 +31,82 @@ namespace LocalAIApp
         private readonly ProgressBar _progressBar;
         private readonly Button _downloadButton;
         private readonly Button _cancelDownloadButton;
+        private readonly Button _browseButton;
+        private CancellationTokenSource? _catalogRequest;
+        private CancellationTokenSource? _fileRequest;
         private bool _isDownloading;
+        private bool _isCatalogBusy;
 
         public event Action<string, string, string>? DownloadRequested;
         public event Action? CancelRequested;
 
         public HuggingFaceDownloadForm(string modelsFolder)
         {
-            Text = "Télécharger un modèle Hugging Face";
+            Text = "Catalogue de modèles Hugging Face — Local IA Runner";
             Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             StartPosition = FormStartPosition.CenterParent;
-            MinimumSize = new Size(680, 510);
-            Size = new Size(760, 590);
+            MinimumSize = new Size(760, 570);
+            Size = new Size(900, 690);
             BackColor = ThemeColors.Background;
             ForeColor = ThemeColors.TextPrimary;
             Font = new Font("Segoe UI", 9.5f);
+
+            _searchTextBox = CreateTextBox("Rechercher un modèle (ex. Qwen, Llama, Mistral)…");
+            _searchButton = CreateButton("Rechercher", ThemeColors.Primary, ThemeColors.PrimaryHover);
+            _searchButton.Click += async (_, _) => await SearchCatalogAsync();
+            _searchTextBox.KeyDown += async (_, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    await SearchCatalogAsync();
+                }
+            };
+
+            _modelList = new ListView
+            {
+                Dock = DockStyle.Fill,
+                View = View.Details,
+                FullRowSelect = true,
+                MultiSelect = false,
+                HideSelection = false,
+                GridLines = false,
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = ThemeColors.CodeBackground,
+                ForeColor = ThemeColors.TextPrimary,
+                Font = new Font("Segoe UI", 9.5f),
+                HeaderStyle = ColumnHeaderStyle.Nonclickable
+            };
+            _modelList.Columns.Add("Modèle public", 510);
+            _modelList.Columns.Add("Téléchargements", 120, HorizontalAlignment.Right);
+            _modelList.Columns.Add("Likes", 75, HorizontalAlignment.Right);
+            _modelList.SelectedIndexChanged += async (_, _) => await LoadSelectedModelFilesAsync();
+
+            _fileComboBox = new ComboBox
+            {
+                Dock = DockStyle.Fill,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = ThemeColors.CodeBackground,
+                ForeColor = ThemeColors.TextPrimary,
+                Font = new Font("Segoe UI", 9.5f),
+                Enabled = false
+            };
+            _selectedModelLabel = new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "Sélectionne un modèle pour voir ses fichiers GGUF.",
+                ForeColor = ThemeColors.TextSecondary,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            _catalogStatusLabel = new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "Chargement du catalogue public…",
+                ForeColor = ThemeColors.TextMuted,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
 
             _repositoryTextBox = CreateTextBox("ex. bartowski/Qwen_Qwen3-0.6B-GGUF");
             _repositoryTextBox.Text = "bartowski/Qwen_Qwen3-0.6B-GGUF";
@@ -53,7 +128,7 @@ namespace LocalAIApp
             {
                 AutoSize = false,
                 Dock = DockStyle.Fill,
-                Text = "Prêt. Choisis un dépôt public et le nom exact du fichier GGUF.",
+                Text = "Les modèles téléchargés seront enregistrés dans ce dossier.",
                 ForeColor = ThemeColors.TextMuted,
                 AutoEllipsis = true,
                 TextAlign = ContentAlignment.MiddleLeft
@@ -66,48 +141,53 @@ namespace LocalAIApp
                 Style = ProgressBarStyle.Continuous
             };
 
-            _downloadButton = CreateButton("Télécharger", ThemeColors.Primary, ThemeColors.PrimaryHover);
+            _downloadButton = CreateButton("Télécharger le GGUF sélectionné", ThemeColors.Primary, ThemeColors.PrimaryHover);
             _downloadButton.Click += (_, _) => RequestDownload();
-            _cancelDownloadButton = CreateButton("Annuler le téléchargement", ThemeColors.BorderLight, ThemeColors.Border);
+            _cancelDownloadButton = CreateButton("Annuler", ThemeColors.BorderLight, ThemeColors.Border);
             _cancelDownloadButton.Enabled = false;
             _cancelDownloadButton.Click += (_, _) => RequestCancel();
-            var browseButton = CreateButton("Parcourir Hugging Face…", ThemeColors.BorderLight, ThemeColors.Border);
-            browseButton.Click += (_, _) => OpenHuggingFace();
+            _browseButton = CreateButton("Ouvrir le site", ThemeColors.BorderLight, ThemeColors.Border);
+            _browseButton.Click += (_, _) => OpenHuggingFace();
             var closeButton = CreateButton("Fermer", ThemeColors.BorderLight, ThemeColors.Border);
             closeButton.Click += (_, _) => Close();
+
+            _tabs = new TabControl
+            {
+                Dock = DockStyle.Fill,
+                Font = new Font("Segoe UI", 9.5f)
+            };
+            _tabs.TabPages.Add(CreateCatalogPage());
+            _tabs.TabPages.Add(CreateManualPage());
+            _tabs.SelectedIndexChanged += (_, _) => UpdateDownloadButtonText();
+
+            var title = new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "Catalogue de modèles GGUF",
+                Font = new Font("Segoe UI Semibold", 16f),
+                ForeColor = ThemeColors.TextPrimary,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
 
             var root = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 8,
-                Padding = new Padding(20),
+                RowCount = 6,
+                Padding = new Padding(18, 12, 18, 12),
                 BackColor = ThemeColors.Background
             };
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-
-            var title = new Label
-            {
-                Dock = DockStyle.Fill,
-                Text = "Télécharger un modèle",
-                Font = new Font("Segoe UI Semibold", 16f),
-                ForeColor = ThemeColors.TextPrimary,
-                TextAlign = ContentAlignment.MiddleLeft
-            };
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
             root.Controls.Add(title, 0, 0);
-            root.Controls.Add(CreateField("Dépôt Hugging Face", _repositoryTextBox), 0, 1);
-            root.Controls.Add(CreateField("Nom exact du fichier GGUF", _filenameTextBox), 0, 2);
-            root.Controls.Add(CreateField("Révision (facultatif)", _revisionTextBox), 0, 3);
-            root.Controls.Add(CreateField("Enregistrement dans", _folderLabel), 0, 4);
-            root.Controls.Add(_progressBar, 0, 5);
-            root.Controls.Add(_statusLabel, 0, 6);
+            root.Controls.Add(_tabs, 0, 1);
+            root.Controls.Add(CreateField("Dossier d’enregistrement", _folderLabel), 0, 2);
+            root.Controls.Add(_progressBar, 0, 3);
+            root.Controls.Add(_statusLabel, 0, 4);
 
             var buttons = new FlowLayoutPanel
             {
@@ -115,17 +195,20 @@ namespace LocalAIApp
                 FlowDirection = FlowDirection.RightToLeft,
                 WrapContents = false,
                 BackColor = ThemeColors.Background,
-                Padding = new Padding(0, 8, 0, 0)
+                Padding = new Padding(0, 6, 0, 0)
             };
             buttons.Controls.Add(closeButton);
             buttons.Controls.Add(_cancelDownloadButton);
             buttons.Controls.Add(_downloadButton);
-            buttons.Controls.Add(browseButton);
-            root.Controls.Add(buttons, 0, 7);
+            buttons.Controls.Add(_browseButton);
+            root.Controls.Add(buttons, 0, 5);
 
             Controls.Add(root);
+            Shown += async (_, _) => await SearchCatalogAsync();
             FormClosing += (_, e) =>
             {
+                _catalogRequest?.Cancel();
+                _fileRequest?.Cancel();
                 if (_isDownloading && e.CloseReason == CloseReason.UserClosing)
                     CancelRequested?.Invoke();
             };
@@ -182,18 +265,285 @@ namespace LocalAIApp
                 : cancelled ? ThemeColors.Warning : ThemeColors.Error;
         }
 
+        private TabPage CreateCatalogPage()
+        {
+            var page = new TabPage("Catalogue")
+            {
+                BackColor = ThemeColors.Background,
+                ForeColor = ThemeColors.TextPrimary,
+                Padding = new Padding(10)
+            };
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 5,
+                BackColor = ThemeColors.Background
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));
+
+            var searchRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = ThemeColors.Background
+            };
+            searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
+            searchRow.Controls.Add(_searchTextBox, 0, 0);
+            searchRow.Controls.Add(_searchButton, 1, 0);
+
+            var hint = new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "GGUF publics à fichier unique, triés par popularité. Choisis un modèle puis sa quantification.",
+                ForeColor = ThemeColors.TextMuted,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+
+            var selection = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = ThemeColors.Background,
+                Padding = new Padding(0, 4, 0, 0)
+            };
+            selection.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            selection.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            selection.Controls.Add(_selectedModelLabel, 0, 0);
+            selection.Controls.Add(CreateField("Fichier GGUF (les projecteurs mmproj sont masqués)", _fileComboBox), 0, 1);
+
+            layout.Controls.Add(searchRow, 0, 0);
+            layout.Controls.Add(hint, 0, 1);
+            layout.Controls.Add(_modelList, 0, 2);
+            layout.Controls.Add(_catalogStatusLabel, 0, 3);
+            layout.Controls.Add(selection, 0, 4);
+            page.Controls.Add(layout);
+            return page;
+        }
+
+        private TabPage CreateManualPage()
+        {
+            var page = new TabPage("Saisie manuelle")
+            {
+                BackColor = ThemeColors.Background,
+                ForeColor = ThemeColors.TextPrimary,
+                Padding = new Padding(16)
+            };
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                Height = 252,
+                ColumnCount = 1,
+                RowCount = 4,
+                BackColor = ThemeColors.Background
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            layout.Controls.Add(CreateField("Dépôt Hugging Face public", _repositoryTextBox), 0, 0);
+            layout.Controls.Add(CreateField("Nom exact du fichier GGUF", _filenameTextBox), 0, 1);
+            layout.Controls.Add(CreateField("Révision (facultatif)", _revisionTextBox), 0, 2);
+            layout.Controls.Add(new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "Le fichier est enregistré dans le dossier configuré ci-dessous. Les dépôts privés ou protégés demandant une connexion ne sont pas pris en charge.",
+                ForeColor = ThemeColors.TextMuted,
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleLeft
+            }, 0, 3);
+            page.Controls.Add(layout);
+            return page;
+        }
+
+        private async Task SearchCatalogAsync()
+        {
+            if (_isCatalogBusy || _isDownloading || IsDisposed)
+                return;
+
+            _catalogRequest?.Cancel();
+            _catalogRequest?.Dispose();
+            _catalogRequest = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            var token = _catalogRequest.Token;
+            _isCatalogBusy = true;
+            _searchButton.Enabled = false;
+            _modelList.Items.Clear();
+            _fileComboBox.Items.Clear();
+            _fileComboBox.Enabled = false;
+            _selectedModelLabel.Text = "Sélectionne un modèle pour voir ses fichiers GGUF.";
+            _catalogStatusLabel.Text = "Recherche dans le catalogue Hugging Face…";
+            _catalogStatusLabel.ForeColor = ThemeColors.TextSecondary;
+
+            try
+            {
+                var query = _searchTextBox.Text.Trim();
+                var url = "https://huggingface.co/api/models?filter=gguf&sort=downloads&direction=-1&limit=40";
+                if (!string.IsNullOrWhiteSpace(query))
+                    url += "&search=" + Uri.EscapeDataString(query);
+
+                using var response = await HubClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
+                if (!response.IsSuccessStatusCode)
+                    throw new HttpRequestException($"Hugging Face a répondu HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).");
+
+                var json = await response.Content.ReadAsStringAsync(token);
+                var models = JArray.Parse(json);
+                foreach (var item in models)
+                {
+                    var id = item.Value<string>("id") ?? item.Value<string>("modelId");
+                    if (string.IsNullOrWhiteSpace(id) || !IsValidRepository(id))
+                        continue;
+
+                    var downloads = ReadLong(item["downloads"]);
+                    var likes = ReadLong(item["likes"]);
+                    var row = new ListViewItem(id);
+                    row.SubItems.Add(FormatCount(downloads));
+                    row.SubItems.Add(FormatCount(likes));
+                    row.Tag = id;
+                    _modelList.Items.Add(row);
+                }
+
+                _catalogStatusLabel.Text = _modelList.Items.Count == 0
+                    ? "Aucun modèle GGUF trouvé. Essaie un autre nom ou utilise la saisie manuelle."
+                    : $"{_modelList.Items.Count} modèles trouvés. Sélectionne-en un pour afficher les fichiers disponibles.";
+                _catalogStatusLabel.ForeColor = ThemeColors.TextMuted;
+            }
+            catch (OperationCanceledException)
+            {
+                _catalogStatusLabel.Text = "Recherche annulée ou délai de réponse dépassé.";
+                _catalogStatusLabel.ForeColor = ThemeColors.Warning;
+            }
+            catch (Exception exception)
+            {
+                _catalogStatusLabel.Text = "Catalogue indisponible : " + GetNetworkError(exception);
+                _catalogStatusLabel.ForeColor = ThemeColors.Error;
+            }
+            finally
+            {
+                _isCatalogBusy = false;
+                _searchButton.Enabled = !_isDownloading;
+            }
+        }
+
+        private async Task LoadSelectedModelFilesAsync()
+        {
+            if (_modelList.SelectedItems.Count == 0 || _isDownloading || IsDisposed)
+                return;
+
+            var repository = _modelList.SelectedItems[0].Tag as string;
+            if (string.IsNullOrWhiteSpace(repository))
+                return;
+
+            _fileRequest?.Cancel();
+            _fileRequest?.Dispose();
+            _fileRequest = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            var token = _fileRequest.Token;
+            _fileComboBox.Items.Clear();
+            _fileComboBox.Enabled = false;
+            _selectedModelLabel.Text = repository + " — chargement des fichiers…";
+            _catalogStatusLabel.Text = "Lecture de la liste des fichiers du dépôt…";
+            _catalogStatusLabel.ForeColor = ThemeColors.TextSecondary;
+
+            try
+            {
+                using var response = await HubClient.GetAsync(GetModelInfoUrl(repository), HttpCompletionOption.ResponseHeadersRead, token);
+                if (!response.IsSuccessStatusCode)
+                    throw new HttpRequestException($"Hugging Face a répondu HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).");
+
+                var json = await response.Content.ReadAsStringAsync(token);
+                var model = JObject.Parse(json);
+                var siblings = model["siblings"] as JArray;
+                if (siblings != null)
+                {
+                    foreach (var sibling in siblings)
+                    {
+                        var name = sibling.Value<string>("rfilename");
+                        if (string.IsNullOrWhiteSpace(name) || name.Contains('/') || name.Contains('\\') ||
+                            !string.Equals(Path.GetExtension(name), ".gguf", StringComparison.OrdinalIgnoreCase) ||
+                            name.Contains("mmproj", StringComparison.OrdinalIgnoreCase) ||
+                            Regex.IsMatch(name, @"-\d{5}-of-\d{5}\.gguf$", RegexOptions.IgnoreCase))
+                            continue;
+
+                        _fileComboBox.Items.Add(new HubFile(name, ReadLong(sibling["size"])));
+                    }
+                }
+
+                _selectedModelLabel.Text = repository;
+                if (_fileComboBox.Items.Count > 0)
+                {
+                    _fileComboBox.SelectedIndex = FindRecommendedFileIndex();
+                    _fileComboBox.Enabled = true;
+                    _catalogStatusLabel.Text = $"{_fileComboBox.Items.Count} fichiers GGUF disponibles. Choisis la quantification adaptée à ta mémoire.";
+                    _catalogStatusLabel.ForeColor = ThemeColors.TextMuted;
+                }
+                else
+                {
+                    _catalogStatusLabel.Text = "Aucun fichier GGUF téléchargeable trouvé dans ce dépôt.";
+                    _catalogStatusLabel.ForeColor = ThemeColors.Warning;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                _catalogStatusLabel.Text = "Chargement des fichiers annulé ou délai de réponse dépassé.";
+                _catalogStatusLabel.ForeColor = ThemeColors.Warning;
+            }
+            catch (Exception exception)
+            {
+                _catalogStatusLabel.Text = "Impossible de lire ce dépôt : " + GetNetworkError(exception);
+                _catalogStatusLabel.ForeColor = ThemeColors.Error;
+            }
+        }
+
+        private int FindRecommendedFileIndex()
+        {
+            for (var i = 0; i < _fileComboBox.Items.Count; i++)
+            {
+                if (_fileComboBox.Items[i] is HubFile file &&
+                    file.Name.Contains("Q4_K_M", StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+            for (var i = 0; i < _fileComboBox.Items.Count; i++)
+            {
+                if (_fileComboBox.Items[i] is HubFile file &&
+                    file.Name.Contains("Q4", StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+            return 0;
+        }
+
         private void RequestDownload()
         {
             if (_isDownloading)
                 return;
 
-            var repository = _repositoryTextBox.Text.Trim().Trim('/');
-            var filename = _filenameTextBox.Text.Trim();
-            var revision = string.IsNullOrWhiteSpace(_revisionTextBox.Text)
-                ? "main"
-                : _revisionTextBox.Text.Trim();
-            if (!Regex.IsMatch(repository,
-                    @"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"))
+            string repository;
+            string filename;
+            string revision;
+            if (_tabs.SelectedIndex == 0)
+            {
+                if (_modelList.SelectedItems.Count == 0 || _fileComboBox.SelectedItem is not HubFile selectedFile)
+                {
+                    SetCompleted("Choisis un modèle dans le catalogue, puis un fichier GGUF.", false);
+                    return;
+                }
+                repository = _modelList.SelectedItems[0].Tag as string ?? string.Empty;
+                filename = selectedFile.Name;
+                revision = "main";
+            }
+            else
+            {
+                repository = _repositoryTextBox.Text.Trim().Trim('/');
+                filename = _filenameTextBox.Text.Trim();
+                revision = string.IsNullOrWhiteSpace(_revisionTextBox.Text) ? "main" : _revisionTextBox.Text.Trim();
+            }
+
+            if (!IsValidRepository(repository))
             {
                 SetCompleted("Saisis un dépôt public au format auteur/nom-du-dépôt.", false);
                 return;
@@ -202,7 +552,7 @@ namespace LocalAIApp
                 !string.Equals(Path.GetExtension(filename), ".gguf", StringComparison.OrdinalIgnoreCase) ||
                 filename.Contains("mmproj", StringComparison.OrdinalIgnoreCase))
             {
-                SetCompleted("Saisis le nom exact d’un fichier de modèle .gguf (pas un mmproj).", false);
+                SetCompleted("Choisis un fichier de modèle .gguf (pas un fichier mmproj).", false);
                 return;
             }
 
@@ -231,7 +581,7 @@ namespace LocalAIApp
         {
             try
             {
-                Process.Start(new ProcessStartInfo("https://huggingface.co/models?search=GGUF")
+                Process.Start(new ProcessStartInfo("https://huggingface.co/models?library=gguf&sort=downloads")
                 {
                     UseShellExecute = true
                 });
@@ -242,12 +592,58 @@ namespace LocalAIApp
             }
         }
 
+        private void UpdateDownloadButtonText()
+        {
+            _downloadButton.Text = _tabs.SelectedIndex == 0 ? "Télécharger le GGUF sélectionné" : "Télécharger le fichier GGUF";
+        }
+
         private void SetInputsEnabled(bool enabled)
         {
             _repositoryTextBox.Enabled = enabled;
             _filenameTextBox.Enabled = enabled;
             _revisionTextBox.Enabled = enabled;
             _downloadButton.Enabled = enabled;
+            _searchTextBox.Enabled = enabled;
+            _searchButton.Enabled = enabled && !_isCatalogBusy;
+            _modelList.Enabled = enabled;
+            _fileComboBox.Enabled = enabled && _fileComboBox.Items.Count > 0;
+            _browseButton.Enabled = enabled;
+        }
+
+        private static HttpClient CreateHubClient()
+        {
+            var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("LocalIARunner/1.0 (+https://github.com/cholletflorentin/Local-IA-Runner)");
+            client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+            return client;
+        }
+
+        private static string GetModelInfoUrl(string repository)
+        {
+            var parts = repository.Split('/');
+            return "https://huggingface.co/api/models/" + Uri.EscapeDataString(parts[0]) + "/" + Uri.EscapeDataString(parts[1]);
+        }
+
+        private static bool IsValidRepository(string repository) => Regex.IsMatch(repository,
+            @"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$");
+
+        private static long ReadLong(JToken? token) => long.TryParse(token?.ToString(), out var value) ? value : 0;
+
+        private static string FormatCount(long count) => count >= 1_000_000
+            ? (count / 1_000_000d).ToString("0.#") + " M"
+            : count >= 1_000 ? (count / 1_000d).ToString("0.#") + " k" : count.ToString();
+
+        private static string GetNetworkError(Exception exception)
+        {
+            var baseException = exception.GetBaseException();
+            var message = baseException.Message;
+            if (baseException is SocketException socketException && socketException.ErrorCode == 11001)
+                return "nom DNS Hugging Face introuvable (11001). Vérifie la connexion, le DNS ou le proxy.";
+            if (message.Contains("11001", StringComparison.OrdinalIgnoreCase))
+                return "nom DNS Hugging Face introuvable (11001). Vérifie la connexion, le DNS ou le proxy.";
+            if (message.Contains("403", StringComparison.OrdinalIgnoreCase))
+                return "accès refusé. Le dépôt peut être privé ou demander l’acceptation de sa licence.";
+            return message;
         }
 
         private static TextBox CreateTextBox(string placeholder)
@@ -305,5 +701,25 @@ namespace LocalAIApp
             button.FlatAppearance.BorderColor = ThemeColors.Border;
             return button;
         }
+
+        private sealed class HubFile
+        {
+            public string Name { get; }
+
+            public HubFile(string name, long size)
+            {
+                Name = name;
+                Size = size;
+            }
+
+            private long Size { get; }
+
+            public override string ToString()
+            {
+                var size = Size <= 0 ? string.Empty : " — " + (Size / (1024d * 1024d * 1024d)).ToString("0.##") + " Gio";
+                return Name + size;
+            }
+        }
     }
 }
+
