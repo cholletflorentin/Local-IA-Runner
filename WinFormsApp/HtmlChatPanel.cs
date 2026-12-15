@@ -31,6 +31,7 @@ public sealed class ChatPanel : DoubleBufferedPanel
     private bool _browserInitializationStarted;
     private bool _speechSupported;
     private bool _voiceConversationMode;
+    private bool _voiceFeaturesEnabled = true;
     private readonly HashSet<int> _speechPendingMessageIndices = new();
     private readonly System.Windows.Forms.Timer _initializationWatchdog = new() { Interval = 30_000 };
 
@@ -124,7 +125,18 @@ public sealed class ChatPanel : DoubleBufferedPanel
     {
         RunOnUi(() =>
         {
-            _voiceConversationMode = enabled;
+            _voiceConversationMode = enabled && _voiceFeaturesEnabled;
+            RenderAll(forceBottom: false);
+        });
+    }
+
+    public void SetVoiceFeaturesEnabled(bool enabled)
+    {
+        RunOnUi(() =>
+        {
+            _voiceFeaturesEnabled = enabled;
+            if (!enabled)
+                _voiceConversationMode = false;
             RenderAll(forceBottom: false);
         });
     }
@@ -548,7 +560,7 @@ public sealed class ChatPanel : DoubleBufferedPanel
                 case "readAloud":
                 {
                     var conversationIndex = (int?)request["conversationIndex"];
-                    if ((_speechSupported || _voiceConversationMode) && conversationIndex is >= 0 &&
+                    if (_voiceFeaturesEnabled && (_speechSupported || _voiceConversationMode) && conversationIndex is >= 0 &&
                         !_speechPendingMessageIndices.Contains(conversationIndex.Value))
                     {
                         _speechPendingMessageIndices.Add(conversationIndex.Value);
@@ -769,7 +781,7 @@ public sealed class ChatPanel : DoubleBufferedPanel
         if (!_documentReady || IsDisposed)
             return;
         var json = ToJson(_entries.Select(entry => entry.ToViewModel(
-            _speechSupported, _speechPendingMessageIndices, _voiceConversationMode)).ToArray());
+            _speechSupported, _speechPendingMessageIndices, _voiceConversationMode, _voiceFeaturesEnabled)).ToArray());
         RunScript($"window.localIA?.render({json}, {(forceBottom ? "true" : "false")});");
         RunScript($"window.localIA?.setActivity({ToJson(_activity)});");
     }
@@ -782,7 +794,7 @@ public sealed class ChatPanel : DoubleBufferedPanel
         if (index < 0)
             return;
         var json = ToJson(_streamEntry.ToViewModel(
-            _speechSupported, _speechPendingMessageIndices, _voiceConversationMode));
+            _speechSupported, _speechPendingMessageIndices, _voiceConversationMode, _voiceFeaturesEnabled));
         RunScript($"window.localIA?.updateStreaming({index}, {json});");
     }
 
@@ -848,7 +860,7 @@ public sealed class ChatPanel : DoubleBufferedPanel
         public List<ChatAttachment> Attachments { get; set; } = new();
         public List<ComparisonColumn> Comparison { get; set; } = new();
 
-        public object ToViewModel(bool speechSupported, ISet<int> speechPendingMessageIndices, bool voiceConversationMode) => new
+        public object ToViewModel(bool speechSupported, ISet<int> speechPendingMessageIndices, bool voiceConversationMode, bool voiceFeaturesEnabled) => new
         {
             role = Role,
             sender = Sender,
@@ -858,7 +870,7 @@ public sealed class ChatPanel : DoubleBufferedPanel
             systemKind = SystemKind,
             streaming = IsStreaming,
             conversationIndex = ConversationIndex,
-            canSpeak = Role == "assistant" && (speechSupported || voiceConversationMode) && ConversationIndex >= 0,
+            canSpeak = voiceFeaturesEnabled && Role == "assistant" && (speechSupported || voiceConversationMode) && ConversationIndex >= 0,
             voiceConversation = voiceConversationMode,
             speechPending = speechPendingMessageIndices.Contains(ConversationIndex),
             attachments = Attachments.Select(attachment => new

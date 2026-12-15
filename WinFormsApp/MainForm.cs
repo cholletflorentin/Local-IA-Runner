@@ -61,6 +61,10 @@ namespace LocalAIApp
         private bool _isVoiceRecording;
         private bool _discardVoiceRecording;
         private bool _isTranscribingVoice;
+        private bool _voiceBetaNoticeShown;
+        private bool _starterModelPromptShown;
+        private bool _starterModelDownloadPending;
+        private bool _starterModelOfferPending;
         private bool _isClosing;
         private DateTime _voiceRecordingStartedAt;
         private readonly System.Windows.Forms.Timer _voiceRecordingTimer = new() { Interval = 250 };
@@ -476,6 +480,94 @@ namespace LocalAIApp
             ScanModelsFolder();
         }
 
+        private void MaybeShowStarterModelOffer()
+        {
+            if (!_starterModelOfferPending || _starterModelPromptShown ||
+                _appSettings.StarterModelOfferDismissed || !_isPythonReady ||
+                _isGenerating || _imageGenerationActive || IsDisposed)
+                return;
+
+            _starterModelPromptShown = true;
+            _starterModelOfferPending = false;
+            var choice = MessageBox.Show(this,
+                "Aucun modèle GGUF n’a été trouvé. Veux-tu télécharger Qwen3-0.6B depuis Hugging Face pour essayer l’application ?\n\n" +
+                "Oui : Q4_K_M (plus petit, environ 0,48 Go)\n" +
+                "Non : Q6_K (environ 0,62 Go)\n" +
+                "Annuler : passer cette étape",
+                "Modèle de démarrage facultatif",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Information,
+                MessageBoxDefaultButton.Button1);
+
+            if (choice == DialogResult.Cancel)
+            {
+                _appSettings.StarterModelOfferDismissed = true;
+                SaveAppSettings();
+                return;
+            }
+
+            StartStarterModelDownload(choice == DialogResult.Yes
+                ? "Qwen3-0.6B-Q4_K_M.gguf"
+                : "Qwen3-0.6B-Q6_K.gguf");
+        }
+
+        private void StartStarterModelDownload(string filename)
+        {
+            if (!_isPythonReady || _isGenerating || _imageGenerationActive)
+            {
+                _starterModelOfferPending = true;
+                _starterModelPromptShown = false;
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(_modelsFolder))
+            {
+                _modelsFolder = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                    "LocalIARunner", "Models");
+                _sidebarPanel.SetModelsFolder(_modelsFolder);
+                SaveModelsFolder();
+            }
+
+            _starterModelDownloadPending = true;
+            _appSettings.StarterModelOfferDismissed = true;
+            SaveAppSettings();
+            _isGenerating = true;
+            _isCancellingGeneration = false;
+            _generationTimedOut = false;
+            _generationLastProgressTime = DateTime.Now;
+            _inputPanel.SetGenerating(true);
+            _inputPanel.SetCancelling(false);
+            _statusBar.SetStatus("Téléchargement du modèle de démarrage depuis Hugging Face…", StatusType.Info);
+
+            var request = JsonConvert.SerializeObject(new
+            {
+                type = "download_huggingface_model",
+                repo_id = "bartowski/Qwen_Qwen3-0.6B-GGUF",
+                filename,
+                models_folder = _modelsFolder
+            });
+            QueuePythonBackendWrite(request, exception =>
+            {
+                if (IsDisposed || Disposing || !IsHandleCreated)
+                    return;
+                BeginInvoke(new Action(() =>
+                {
+                    _starterModelDownloadPending = false;
+                    _appSettings.StarterModelOfferDismissed = false;
+                    SaveAppSettings();
+                    _isGenerating = false;
+                    _inputPanel.SetGenerating(false);
+                    _inputPanel.SetCancelling(false);
+                    _statusBar.SetStatus("Impossible de lancer le téléchargement : " + exception.Message,
+                        StatusType.Error);
+                    _chatPanel.AddSystemMessage(
+                        "Impossible de lancer le téléchargement du modèle de démarrage : " + exception.Message,
+                        MessageType.Error);
+                }));
+            });
+        }
+
         private void ScanModelsFolder(bool forceFullScan = false, bool forceQuickScan = false)
         {
             var modelFolder = _modelsFolder ?? "";
@@ -658,6 +750,16 @@ namespace LocalAIApp
                                 _chatPanel.AddSystemMessage(
                                     $"{skippedMmprojCount} projecteur(s) mmproj détecté(s). Ils ne sont pas sélectionnables seuls et seront associés automatiquement au modèle GGUF du même dossier lorsqu'une correspondance unique est trouvée.",
                                     MessageType.Info);
+                            }
+
+                            if (models.Count == 0 && !_appSettings.StarterModelOfferDismissed)
+                            {
+                                _starterModelOfferPending = true;
+                                MaybeShowStarterModelOffer();
+                            }
+                            else if (models.Count > 0)
+                            {
+                                _starterModelOfferPending = false;
                             }
                         }
                         finally
@@ -1137,6 +1239,9 @@ namespace LocalAIApp
 
         private void OnVoiceRecordClicked(object? sender, EventArgs e)
         {
+            if (!_appSettings.VoiceChatEnabled)
+                return;
+            ShowVoiceBetaNotice();
             if (_isVoiceRecording)
             {
                 StopVoiceRecording();
@@ -1399,10 +1504,17 @@ namespace LocalAIApp
         }
 
         private void UpdateChatSpeechCapability() =>
-            _chatPanel?.SetSpeechCapability(_supportsLlamaCppSpeech || HasConfiguredVoiceOutputModel());
+            _chatPanel?.SetSpeechCapability(_appSettings.VoiceChatEnabled &&
+                (_supportsLlamaCppSpeech || HasConfiguredVoiceOutputModel()));
 
         private void OnSpeakMessageRequested(int messageIndex)
         {
+            if (!_appSettings.VoiceChatEnabled)
+            {
+                _chatPanel.SetSpeechPending(messageIndex, false);
+                return;
+            }
+            ShowVoiceBetaNotice();
             if (_isVoiceRecording || _isTranscribingVoice)
             {
                 _chatPanel.SetSpeechPending(messageIndex, false);
@@ -1952,6 +2064,7 @@ namespace LocalAIApp
                             _statusBar.SetStatus("Pret - " + msg.Model, StatusType.Success);
                             _inputPanel.SetReady(true);
                             SendLlamaComputePreference();
+                            MaybeShowStarterModelOffer();
                             if (!string.IsNullOrWhiteSpace(_selectedModelPath))
                                 RequestModelCapabilities(_selectedModelPath);
                             break;
@@ -2129,19 +2242,16 @@ namespace LocalAIApp
                             if ((msg.Content ?? "").StartsWith(
                                     "Le modèle dédié n’a pas pu être chargé", StringComparison.OrdinalIgnoreCase))
                                 _contextCompactionModelName = _selectedModelName;
-                            ShowSubagentActivity(activate: false);
                             _subagentActivityForm?.AppendContextCompactionActivity("progress", msg.Content ?? "Compaction du contexte en cours…");
                             _statusBar.SetStatus(msg.Content ?? "Compaction du contexte en cours…", StatusType.Info);
                             break;
                         case "context_compaction_delta":
                             MarkGenerationProgress();
-                            ShowSubagentActivity(activate: false);
                             _subagentActivityForm?.AppendContextCompactionActivity("delta", msg.Content ?? "");
                             _statusBar.SetStatus("Compaction du contexte — résumé en cours…", StatusType.Info);
                             break;
                         case "context_compaction_thinking_delta":
                             MarkGenerationProgress();
-                            ShowSubagentActivity(activate: false);
                             _subagentActivityForm?.AppendContextCompactionActivity("thinking_delta", msg.Content ?? "");
                             _statusBar.SetStatus("Compaction du contexte — réflexion du modèle…", StatusType.Info);
                             break;
@@ -2334,6 +2444,88 @@ namespace LocalAIApp
                             MarkGenerationProgress();
                             ApplyGeneratedConversationTitle(msg);
                             break;
+                        case "huggingface_model_download_progress":
+                            MarkGenerationProgress();
+                            _statusBar.SetStatus(msg.Content ?? "Téléchargement du modèle depuis Hugging Face…", StatusType.Info);
+                            break;
+                        case "huggingface_model_download_complete":
+                        {
+                            MarkGenerationProgress();
+                            var downloadedPath = (msg.ModelPath ?? "").Trim();
+                            var isStarterDownload = _starterModelDownloadPending;
+                            _starterModelDownloadPending = false;
+                            if (!string.IsNullOrWhiteSpace(downloadedPath))
+                            {
+                                var downloadedFolder = Path.GetDirectoryName(downloadedPath) ?? "";
+                                if (isStarterDownload)
+                                {
+                                    _appSettings.DefaultTextModelPath = downloadedPath;
+                                    _appSettings.StarterModelOfferDismissed = true;
+                                }
+                                if (string.IsNullOrWhiteSpace(_modelsFolder) && Directory.Exists(downloadedFolder))
+                                {
+                                    _modelsFolder = downloadedFolder;
+                                    _sidebarPanel.SetModelsFolder(_modelsFolder);
+                                    SaveModelsFolder();
+                                }
+                                if (isStarterDownload)
+                                    SaveAppSettings();
+                                ScanModelsFolder();
+                            }
+
+                            if (isStarterDownload)
+                            {
+                                _generationWatchdog?.Dispose();
+                                _generationWatchdog = null;
+                                _isGenerating = false;
+                                _isCancellingGeneration = false;
+                                _inputPanel.SetGenerating(false);
+                                _inputPanel.SetCancelling(false);
+                                _statusBar.SetStatus("Modèle de démarrage téléchargé; analyse du dossier…", StatusType.Success);
+                                _chatPanel.AddSystemMessage(
+                                    "Qwen3-0.6B est téléchargé et ajouté à la liste des modèles. Il sera sélectionné comme modèle de texte par défaut.",
+                                    MessageType.Info);
+                                ApplyPendingUpdateWhenIdle();
+                            }
+                            else
+                            {
+                                _statusBar.SetStatus(msg.Content ?? "Téléchargement Hugging Face terminé.", StatusType.Success);
+                            }
+                            break;
+                        }
+                        case "huggingface_model_download_error":
+                        {
+                            var isStarterDownload = _starterModelDownloadPending;
+                            _starterModelDownloadPending = false;
+                            var downloadError = string.IsNullOrWhiteSpace(msg.Content)
+                                ? "Le téléchargement depuis Hugging Face a échoué."
+                                : msg.Content;
+                            if (isStarterDownload)
+                            {
+                                _generationWatchdog?.Dispose();
+                                _generationWatchdog = null;
+                                _isGenerating = false;
+                                _isCancellingGeneration = false;
+                                _inputPanel.SetGenerating(false);
+                                _inputPanel.SetCancelling(false);
+                                _appSettings.StarterModelOfferDismissed = false;
+                                SaveAppSettings();
+                                _statusBar.SetStatus(msg.Cancelled ? "Téléchargement annulé." : downloadError,
+                                    msg.Cancelled ? StatusType.Warning : StatusType.Error);
+                                _chatPanel.AddSystemMessage(
+                                    msg.Cancelled ? "Téléchargement du modèle de démarrage annulé." : downloadError,
+                                    msg.Cancelled ? MessageType.Info : MessageType.Error);
+                                ApplyPendingUpdateWhenIdle();
+                            }
+                            else
+                            {
+                                _statusBar.SetStatus(msg.Cancelled ? "Téléchargement Hugging Face annulé." : downloadError,
+                                    msg.Cancelled ? StatusType.Warning : StatusType.Error);
+                                if (!msg.Cancelled)
+                                    _chatPanel.AddSystemMessage(downloadError, MessageType.Error);
+                            }
+                            break;
+                        }
                         case "error":
                             var backendError = string.IsNullOrWhiteSpace(msg.Content)
                                 ? "Erreur inconnue du backend."
@@ -3090,6 +3282,7 @@ namespace LocalAIApp
                     image_minimum_free_disk_gb = _appSettings.ImageMinimumFreeDiskGb,
                     generation_timeout_seconds = _appSettings.GenerationTimeoutSeconds,
                     code_execution_timeout_seconds = _appSettings.CodeExecutionTimeoutSeconds,
+                    models_folder = _modelsFolder,
                     generated_images_directory = ImageGeneratorForm.GetConfiguredOutputDirectory()
                 };
                 var json = JsonConvert.SerializeObject(request);
@@ -3312,6 +3505,12 @@ namespace LocalAIApp
 
         private void OnNewVoiceConversation(object sender, EventArgs e)
         {
+            if (!_appSettings.VoiceChatEnabled)
+            {
+                _chatPanel.AddSystemMessage("Le chat vocal est désactivé dans les paramètres.", MessageType.Info);
+                return;
+            }
+            ShowVoiceBetaNotice();
             StartNewConversation(voiceMode: true);
         }
 
@@ -3348,11 +3547,28 @@ namespace LocalAIApp
 
         private void ApplyVoiceConversationMode()
         {
+            var voiceEnabled = _appSettings.VoiceChatEnabled;
             var inputModelPath = (_appSettings.VoiceInputModelPath ?? "").Trim();
-            var microphoneAvailable = _currentConversationIsVoice &&
+            var voiceMode = voiceEnabled && _currentConversationIsVoice;
+            var microphoneAvailable = voiceMode &&
                 inputModelPath.Length > 0 && File.Exists(inputModelPath);
-            _inputPanel.SetVoiceMode(_currentConversationIsVoice, microphoneAvailable);
-            _chatPanel.SetVoiceConversationMode(_currentConversationIsVoice);
+            _sidebarPanel.SetVoiceChatEnabled(voiceEnabled);
+            _inputPanel.SetVoiceChatEnabled(voiceEnabled);
+            _inputPanel.SetVoiceMode(voiceMode, microphoneAvailable);
+            _chatPanel.SetVoiceFeaturesEnabled(voiceEnabled);
+            _chatPanel.SetVoiceConversationMode(voiceMode);
+        }
+
+        private void ShowVoiceBetaNotice()
+        {
+            if (_voiceBetaNoticeShown)
+                return;
+            _voiceBetaNoticeShown = true;
+            MessageBox.Show(this,
+                "Le chat vocal et la lecture audio sont encore en bêta. Leur fonctionnement peut varier selon les modèles vocaux configurés dans les paramètres.",
+                "Fonction bêta — chat vocal",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
         }
 
         private void OnDeleteConversation(object sender, string filename)
@@ -5341,6 +5557,8 @@ namespace LocalAIApp
         public string VoiceInputModelPath { get; set; } = "";
         public string VoiceOutputModelPath { get; set; } = "";
         public bool KeepChatModelLoadedForOmni { get; set; } = false;
+        public bool VoiceChatEnabled { get; set; } = true;
+        public bool StarterModelOfferDismissed { get; set; } = false;
         public bool EnableConversationNaming { get; set; } = true;
         public bool EnableImageGenerationTool { get; set; } = true;
         public bool IncludeCurrentDateTime { get; set; } = false;
@@ -5508,6 +5726,8 @@ namespace LocalAIApp
         public int? Pass { get; set; }
         public int? Step { get; set; }
         public long? Downloaded { get; set; }
+        [JsonProperty("total_bytes")]
+        public long? TotalBytes { get; set; }
     }
 
     // ===== THEME =====
@@ -6037,6 +6257,7 @@ namespace LocalAIApp
         private bool _isCancelling = false;
         private bool _isEditingMessage;
         private bool _voiceMode;
+        private bool _voiceChatEnabled = true;
         private bool _microphoneConfigured;
         private bool _voiceInputEnabled;
         private bool _voiceRecording;
@@ -6123,6 +6344,8 @@ namespace LocalAIApp
             };
             _voiceRecordBtn.Click += (_, _) =>
             {
+                if (!_voiceChatEnabled)
+                    return;
                 if (_isGenerating)
                     CancelClicked?.Invoke(this, EventArgs.Empty);
                 else if (!_voiceProcessing)
@@ -6373,9 +6596,16 @@ namespace LocalAIApp
             UpdateInteractionState();
         }
 
+        public void SetVoiceChatEnabled(bool enabled)
+        {
+            _voiceChatEnabled = enabled;
+            UpdateVoiceModeLayout();
+            UpdateInteractionState();
+        }
+
         private void UpdateVoiceModeLayout()
         {
-            _voiceInputEnabled = _voiceMode && _microphoneConfigured && !_isEditingMessage;
+            _voiceInputEnabled = _voiceChatEnabled && _voiceMode && _microphoneConfigured && !_isEditingMessage;
             _inputBox.Visible = !_voiceInputEnabled;
             _voicePanel.Visible = _voiceInputEnabled;
             _attachmentsLabel.Visible = !_voiceInputEnabled;
@@ -6645,6 +6875,7 @@ namespace LocalAIApp
         private ModernButton _browseBtn;
         private ModernButton _newConvBtn;
         private ModernButton _newVoiceConvBtn;
+        private TableLayoutPanel? _sidebarLayout;
         private DoubleBufferedListBox _modelsListBox;
         private DoubleBufferedListBox _conversationsListBox;
         private Label _modelsTitle;
@@ -6672,6 +6903,7 @@ namespace LocalAIApp
                 BackColor = Color.Transparent,
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
+            _sidebarLayout = layout;
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 46F));
@@ -6861,6 +7093,18 @@ namespace LocalAIApp
             layout.Controls.Add(_newVoiceConvBtn, 0, 6);
 
             Controls.Add(layout);
+        }
+
+        public void SetVoiceChatEnabled(bool enabled)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => SetVoiceChatEnabled(enabled)));
+                return;
+            }
+            _newVoiceConvBtn.Visible = enabled;
+            if (_sidebarLayout != null && _sidebarLayout.RowStyles.Count > 6)
+                _sidebarLayout.RowStyles[6].Height = enabled ? 44F : 0F;
         }
 
         private void BrowseFolder()
@@ -7527,6 +7771,7 @@ namespace LocalAIApp
         private ModernTextBox _defaultOmniModelPathTextBox = null!;
         private ModernTextBox _voiceInputModelPathTextBox = null!;
         private ModernTextBox _voiceOutputModelPathTextBox = null!;
+        private CheckBox _enableVoiceChatCheckBox = null!;
         private ComboBox _llamaCppVoiceComboBox = null!;
         private readonly List<string> _availableLlamaCppVoices;
         private CheckBox _keepChatModelLoadedForOmniCheckBox = null!;
@@ -7591,6 +7836,8 @@ namespace LocalAIApp
                 VoiceInputModelPath = currentSettings.VoiceInputModelPath ?? "",
                 VoiceOutputModelPath = currentSettings.VoiceOutputModelPath ?? "",
                 KeepChatModelLoadedForOmni = currentSettings.KeepChatModelLoadedForOmni,
+                VoiceChatEnabled = currentSettings.VoiceChatEnabled,
+                StarterModelOfferDismissed = currentSettings.StarterModelOfferDismissed,
                 EnableConversationNaming = currentSettings.EnableConversationNaming,
                 EnableImageGenerationTool = currentSettings.EnableImageGenerationTool,
                 IncludeCurrentDateTime = currentSettings.IncludeCurrentDateTime,
@@ -7829,6 +8076,21 @@ namespace LocalAIApp
                 height: 104));
 
             AddSection(content, "DISCUSSION VOCALE");
+            _enableVoiceChatCheckBox = new CheckBox
+            {
+                Text = "Activer les fonctions vocales (bêta)",
+                AutoSize = true,
+                ForeColor = ThemeColors.TextPrimary,
+                BackColor = ThemeColors.Surface,
+                FlatStyle = FlatStyle.Flat
+            };
+            content.Controls.Add(CreateSettingCard(
+                "Chat vocal et lecture audio",
+                "Les fonctions vocales sont encore en bêta. Décoche cette option pour masquer le bouton de nouvelle discussion vocale, l’enregistrement vocal et les boutons de lecture des réponses.",
+                _enableVoiceChatCheckBox,
+                editorBelowTitle: true,
+                height: 108));
+
             _voiceInputModelPathTextBox = CreateModelPathTextBox();
             content.Controls.Add(CreateSettingCard(
                 "Modèle d’entrée vocal (transcription)",
@@ -8523,6 +8785,7 @@ namespace LocalAIApp
                 ? "Voix par défaut du modèle"
                 : configuredVoice;
             _keepChatModelLoadedForOmniCheckBox.Checked = Settings.KeepChatModelLoadedForOmni;
+            _enableVoiceChatCheckBox.Checked = Settings.VoiceChatEnabled;
             _useDedicatedConversationTitleModelCheckBox.Checked = Settings.UseDedicatedConversationTitleModel;
             _conversationTitleModelPathTextBox.Text = Settings.ConversationTitleModelPath ?? "";
             _conversationTitleModelPicker.Enabled = Settings.UseDedicatedConversationTitleModel;
@@ -8585,6 +8848,7 @@ namespace LocalAIApp
                     ? ""
                     : _llamaCppVoiceComboBox.SelectedItem?.ToString() ?? "";
             Settings.KeepChatModelLoadedForOmni = _keepChatModelLoadedForOmniCheckBox.Checked;
+            Settings.VoiceChatEnabled = _enableVoiceChatCheckBox.Checked;
             Settings.UseDedicatedConversationTitleModel = _useDedicatedConversationTitleModelCheckBox.Checked;
             Settings.ConversationTitleModelPath = _conversationTitleModelPathTextBox.Text.Trim();
             Settings.UseDedicatedContextCompactionModel = _useDedicatedContextCompactionModelCheckBox.Checked;

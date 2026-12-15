@@ -87,6 +87,12 @@ Les outils web, code, génération d'images et analyse visuelle sont décrits da
 
 Dans **Outils / Paramètres / Outils et accès**, **Commandes système directes** est désactivé par défaut. Une fois autorisé, `run_system_command` lance un programme avec les droits Windows de l'utilisateur; son dossier de départ est limité au dossier de travail et un délai maximal s'applique. Cette permission est séparée de l'exécution Python. Un script Python autorisé peut lui aussi lancer des commandes système.
 
+Quand **Accès au Web** est activé, le modèle dispose également de `download_huggingface_model` pour télécharger un fichier GGUF public depuis Hugging Face. Il doit fournir l'identifiant du dépôt et le nom exact du fichier, par exemple `bartowski/Qwen_Qwen3-0.6B-GGUF` et `Qwen3-0.6B-Q4_K_M.gguf`. Le téléchargement est enregistré dans le dossier de modèles configuré, ne remplace pas un fichier existant et s'arrête s'il ne peut pas conserver au moins 512 Mio d'espace libre. Cette fonction télécharge les fichiers GGUF du modèle; elle ne charge pas les modèles Safetensors.
+
+Au premier démarrage sans modèle de texte détecté, l'application propose facultativement Qwen3-0.6B en Q4_K_M ou Q6_K. Tu peux passer cette étape; si tu acceptes, le modèle est téléchargé depuis le dépôt [bartowski sur Hugging Face](https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF), puis ajouté à la liste des modèles locaux.
+
+Les fonctions de discussion vocale et de lecture audio peuvent être désactivées dans **Outils / Paramètres / Discussion vocale**. Elles sont activées par défaut et signalées comme bêta à leur première utilisation.
+
 ### Forum partagé des IA
 
 Dans **Outils / Paramètres / Outils et accès**, active **Forum partagé des IA** pour autoriser tous les modèles de texte à rechercher et publier des informations. Cette option est désactivée par défaut. Les outils `forum_search` et `forum_post` ne sont proposés qu'une fois l'option activée et les paramètres sauvegardés.
