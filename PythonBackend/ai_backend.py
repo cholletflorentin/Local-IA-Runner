@@ -7021,13 +7021,25 @@ class LlamaCppBackend:
                 "Accept": "application/octet-stream"
             }
         )
+
+        class HuggingFaceRedirectTracker(urllib.request.HTTPRedirectHandler):
+            def __init__(self):
+                super().__init__()
+                self.current_url = url
+
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                self.current_url = newurl
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        redirect_tracker = HuggingFaceRedirectTracker()
+        opener = urllib.request.build_opener(redirect_tracker)
         temporary_path = models_root / f".{filename}.{uuid.uuid4().hex}.download"
         downloaded = 0
         total = 0
         last_progress_at = 0.0
         last_progress_percent = -1
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with opener.open(request, timeout=30) as response:
                 raw_length = response.headers.get("Content-Length", "")
                 try:
                     total = int(raw_length)
@@ -7113,11 +7125,28 @@ class LlamaCppBackend:
                     "model_path": str(destination)
                 })
             return json.dumps(result, ensure_ascii=False)
-        except Exception:
+        except Exception as exception:
             try:
                 temporary_path.unlink(missing_ok=True)
             except OSError:
                 pass
+            reason = getattr(exception, "reason", exception)
+            reason_text = str(reason)
+            is_dns_failure = (
+                isinstance(reason, socket.gaierror)
+                or getattr(reason, "winerror", None) == 11001
+                or getattr(reason, "errno", None) == 11001
+                or "11001" in reason_text
+                or "getaddrinfo failed" in reason_text.casefold()
+            )
+            if is_dns_failure:
+                failed_host = urllib.parse.urlsplit(redirect_tracker.current_url).hostname or "inconnu"
+                raise OSError(
+                    f"Échec DNS (WinError 11001) pour l’hôte « {failed_host} ». "
+                    "Hugging Face redirige le fichier vers ce serveur de stockage. "
+                    "Autorise cet hôte dans le DNS, le proxy ou le pare-feu; les fichiers "
+                    "nécessitent aussi l’accès aux domaines de stockage *.hf.co."
+                ) from exception
             raise
 
     def download_huggingface_model_request(self, arguments):
