@@ -2139,6 +2139,12 @@ namespace LocalAIApp
                             _subagentActivityForm?.AppendContextCompactionActivity("delta", msg.Content ?? "");
                             _statusBar.SetStatus("Compaction du contexte — résumé en cours…", StatusType.Info);
                             break;
+                        case "context_compaction_thinking_delta":
+                            MarkGenerationProgress();
+                            ShowSubagentActivity(activate: false);
+                            _subagentActivityForm?.AppendContextCompactionActivity("thinking_delta", msg.Content ?? "");
+                            _statusBar.SetStatus("Compaction du contexte — réflexion du modèle…", StatusType.Info);
+                            break;
                         case "context_compaction_complete":
                         {
                             _subagentActivityForm?.AppendContextCompactionActivity(

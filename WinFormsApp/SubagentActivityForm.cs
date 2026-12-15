@@ -44,6 +44,7 @@ namespace LocalAIApp
         private string _compactionState = "En attente";
         private int _compactionRunNumber;
         private bool _compactionStreamStarted;
+        private bool _compactionThinkingStarted;
         private bool _allowClose;
         private int _imageGenerationNumber;
 
@@ -324,6 +325,7 @@ namespace LocalAIApp
                     _compactionRunNumber++;
                     _compactionLog!.Clear();
                     _compactionStreamStarted = false;
+                    _compactionThinkingStarted = false;
                     _compactionState = "Préparation";
                     _compactionProgressBar!.Style = ProgressBarStyle.Marquee;
                     _compactionProgressBar.MarqueeAnimationSpeed = 24;
@@ -338,6 +340,26 @@ namespace LocalAIApp
                             ? "Chargement du modèle"
                             : "Génération du résumé";
                     SetCompactionStatus(content, ThemeColors.TextSecondary, log: false);
+                    break;
+                case "thinking_delta":
+                    _compactionState = "Réflexion du modèle";
+                    if (_compactionStatusLabel != null && !_compactionStatusLabel.IsDisposed)
+                    {
+                        _compactionStatusLabel.Text = "Le modèle réfléchit à la compaction…";
+                        _compactionStatusLabel.ForeColor = ThemeColors.TextMuted;
+                    }
+                    if (!string.IsNullOrEmpty(content) && _compactionLog != null && !_compactionLog.IsDisposed)
+                    {
+                        if (!_compactionThinkingStarted)
+                        {
+                            AppendText(_compactionLog,
+                                $"[{DateTime.Now:HH:mm:ss}] Réflexion du modèle (non incluse au résumé) :\n",
+                                _thinkingFont, ThemeColors.TextMuted);
+                            _compactionThinkingStarted = true;
+                        }
+                        AppendText(_compactionLog, content, _thinkingFont, ThemeColors.TextMuted);
+                        ScrollToEnd(_compactionLog);
+                    }
                     break;
                 case "delta":
                     _compactionState = "Génération du résumé";
@@ -362,6 +384,8 @@ namespace LocalAIApp
                 case "complete":
                     _compactionState = "Terminée";
                     StopCompactionProgress();
+                    if (_compactionThinkingStarted && _compactionLog != null && !_compactionLog.IsDisposed)
+                        AppendText(_compactionLog, "\n", _thinkingFont, ThemeColors.TextMuted);
                     if (_compactionStreamStarted && _compactionLog != null && !_compactionLog.IsDisposed)
                         AppendText(_compactionLog, "\n", _bodyFont, ThemeColors.TextPrimary);
                     SetCompactionStatus(string.IsNullOrWhiteSpace(content) ? "Résumé enregistré." : content,

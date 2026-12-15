@@ -3976,23 +3976,28 @@ class LlamaCppBackend:
         in_inline_thinking = False
 
         def emit_visible_content(text, final=False):
-            """Stream only summary text; never expose inline or separate thinking."""
+            """Stream thinking separately from summary text so it can never be compacted."""
             nonlocal content_filter_buffer, in_inline_thinking
             content_filter_buffer += str(text or "")
             visible_parts = []
+            thinking_parts = []
             while content_filter_buffer:
                 lowered = content_filter_buffer.lower()
                 marker = "</think>" if in_inline_thinking else "<think>"
                 marker_index = lowered.find(marker)
                 if marker_index >= 0:
-                    if not in_inline_thinking:
+                    if in_inline_thinking:
+                        thinking_parts.append(content_filter_buffer[:marker_index])
+                    else:
                         visible_parts.append(content_filter_buffer[:marker_index])
                     content_filter_buffer = content_filter_buffer[marker_index + len(marker):]
                     in_inline_thinking = not in_inline_thinking
                     continue
 
                 if final:
-                    if not in_inline_thinking:
+                    if in_inline_thinking:
+                        thinking_parts.append(content_filter_buffer)
+                    else:
                         visible_parts.append(content_filter_buffer)
                     content_filter_buffer = ""
                     break
@@ -4003,14 +4008,20 @@ class LlamaCppBackend:
                     if lowered.endswith(marker[:suffix_length]):
                         retained_suffix_length = suffix_length
                 safe_end = len(content_filter_buffer) - retained_suffix_length
-                if not in_inline_thinking and safe_end > 0:
-                    visible_parts.append(content_filter_buffer[:safe_end])
+                if safe_end > 0:
+                    if in_inline_thinking:
+                        thinking_parts.append(content_filter_buffer[:safe_end])
+                    else:
+                        visible_parts.append(content_filter_buffer[:safe_end])
                 content_filter_buffer = (
                     content_filter_buffer[safe_end:]
                     if retained_suffix_length else ""
                 )
                 break
 
+            thinking_text = "".join(thinking_parts)
+            if thinking_text:
+                self.send({"type": "context_compaction_thinking_delta", "content": thinking_text})
             visible_text = "".join(visible_parts)
             if visible_text:
                 self.send({"type": "context_compaction_delta", "content": visible_text})
@@ -4055,6 +4066,11 @@ class LlamaCppBackend:
                 choice = choices[0] if choices and isinstance(choices[0], dict) else {}
                 message = choice.get("message", {}) if isinstance(choice.get("message", {}), dict) else {}
                 finish_reason = str(choice.get("finish_reason") or "")
+                reasoning = self._api_text(
+                    message.get("reasoning_content", message.get("reasoning", ""))
+                )
+                if reasoning:
+                    self.send({"type": "context_compaction_thinking_delta", "content": reasoning})
                 content = self._api_text(message.get("content", ""))
                 content_parts.append(content)
                 emit_visible_content(content, final=True)
@@ -4110,6 +4126,10 @@ class LlamaCppBackend:
                             )
                             if reasoning:
                                 saw_reasoning = True
+                                self.send({
+                                    "type": "context_compaction_thinking_delta",
+                                    "content": reasoning
+                                })
                             content = self._api_text(delta.get("content", ""))
                             if content:
                                 content_parts.append(content)
