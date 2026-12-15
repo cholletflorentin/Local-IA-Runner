@@ -3643,6 +3643,11 @@ class LlamaCppBackend:
         generated = False
         error_message = ""
         restore_error = ""
+        old_generation_timeout = self.max_generation_seconds
+        timeout = 900
+        deadline = None
+        operation_started = time.monotonic()
+        last_progress_sent = operation_started
         target_model = str(model_path or "").strip()
         with self._server_state_lock:
             original_model = self.model_path or ""
@@ -3652,6 +3657,8 @@ class LlamaCppBackend:
                 timeout = max(30, min(7200, int(timeout)))
             except (TypeError, ValueError):
                 timeout = 900
+            deadline = operation_started + timeout
+            self.max_generation_seconds = timeout
             speech_text = self._speech_text(text)
             if not speech_text:
                 raise ValueError("Cette réponse ne contient pas de texte lisible à voix haute.")
@@ -3659,7 +3666,15 @@ class LlamaCppBackend:
                 speech_text = speech_text[:20000]
 
             self.send({"type": "tts_start", "message_index": message_index})
+            self.send({
+                "type": "tts_progress",
+                "message_index": message_index,
+                "content": "Chargement du modèle vocal…"
+            })
             if target_model and not self._same_model_path(target_model, self.model_path):
+                self.max_generation_seconds = max(
+                    1, int(self._remaining_request_time(deadline, "le chargement du modèle vocal"))
+                )
                 if not self.load_model(target_model, ngl=ngl, threads=threads,
                                        context_size=context_size, use_mmap=use_mmap, notify_ui=False):
                     raise RuntimeError("Impossible de charger le modèle choisi pour la synthèse vocale.")
@@ -3706,16 +3721,42 @@ class LlamaCppBackend:
             output_path = output_directory / f"assistant-voice-{uuid.uuid4().hex}.wav"
             temporary_path = output_path.with_suffix(".wav.part")
             total_bytes = 0
-            with urllib.request.urlopen(request, timeout=timeout) as response, open(temporary_path, "wb") as output:
+            self.send({
+                "type": "tts_progress",
+                "message_index": message_index,
+                "content": "Synthèse vocale en cours…"
+            })
+            with urllib.request.urlopen(
+                    request,
+                    timeout=self._remaining_request_time(deadline, "la synthèse vocale")) as response, \
+                    open(temporary_path, "wb") as output:
                 while True:
-                    chunk = response.read(256 * 1024)
+                    if self._cancel_requested.is_set():
+                        raise InterruptedError("La synthèse vocale a été annulée.")
+                    remaining = self._remaining_request_time(deadline, "la synthèse vocale")
+                    self._set_url_response_timeout(response, remaining)
+                    read_chunk = getattr(response, "read1", response.read)
+                    chunk = read_chunk(256 * 1024)
                     if not chunk:
                         break
                     total_bytes += len(chunk)
                     if total_bytes > 64 * 1024 * 1024:
                         raise RuntimeError("Le fichier audio dépasse la limite de 64 Mio.")
                     output.write(chunk)
+                    now = time.monotonic()
+                    if now - last_progress_sent >= 5:
+                        self.send({
+                            "type": "tts_progress",
+                            "message_index": message_index,
+                            "content": f"Synthèse vocale en cours… {int(now - operation_started)} s"
+                        })
+                        last_progress_sent = now
 
+            self.send({
+                "type": "tts_progress",
+                "message_index": message_index,
+                "content": "Finalisation du fichier audio…"
+            })
             with open(temporary_path, "rb") as audio_file:
                 header = audio_file.read(12)
             if len(header) < 12 or header[:4] not in (b"RIFF", b"RF64") or header[8:12] != b"WAVE":
@@ -3725,6 +3766,11 @@ class LlamaCppBackend:
         except urllib.error.HTTPError as error:
             details = error.read(4096).decode("utf-8", errors="replace").strip()
             error_message = f"llama.cpp a refusé la génération vocale (HTTP {error.code})" + (f" : {details}" if details else ".")
+        except TimeoutError as error:
+            details = str(error).strip()
+            if details.casefold() in ("timed out", "the read operation timed out"):
+                details = "Le modèle n’a pas terminé la synthèse dans le délai configuré."
+            error_message = details or "La synthèse vocale a dépassé le délai configuré."
         except Exception as error:
             error_message = str(error)
         finally:
@@ -3736,12 +3782,22 @@ class LlamaCppBackend:
             try:
                 if (model_to_restore and Path(model_to_restore).is_file() and
                         not self._same_model_path(model_to_restore, self.model_path)):
+                    self.send({
+                        "type": "tts_progress",
+                        "message_index": message_index,
+                        "content": "Rechargement du modèle de conversation…"
+                    })
+                    restore_timeout = max(30, min(180, timeout // 4))
+                    previous_generation_timeout = self.max_generation_seconds
+                    self.max_generation_seconds = restore_timeout
                     try:
                         restored = self.load_model(model_to_restore, ngl=ngl, threads=threads,
                                                    context_size=context_size, use_mmap=use_mmap, notify_ui=False)
                     except Exception as restore_exception:
                         restored = False
                         restore_error = str(restore_exception)
+                    finally:
+                        self.max_generation_seconds = previous_generation_timeout
                     if not restored:
                         restore_error = "Le modèle du chat n’a pas pu être rechargé après la synthèse vocale." + (
                             f" {restore_error}" if restore_error else ""
@@ -3750,6 +3806,7 @@ class LlamaCppBackend:
                     error_message = f"{error_message}\n{restore_error}" if error_message else restore_error
             finally:
                 self._tts_request_lock.release()
+                self.max_generation_seconds = old_generation_timeout
 
         if error_message or not generated:
             if output_path is not None:
@@ -3767,7 +3824,31 @@ class LlamaCppBackend:
                 "voice": voice
             })
 
-    def _new_request_connection(self):
+    @staticmethod
+    def _remaining_request_time(deadline, operation):
+        remaining = float(deadline) - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Délai dépassé pendant {operation}.")
+        return max(0.1, remaining)
+
+    @staticmethod
+    def _set_http_timeout(connection, timeout):
+        timeout = max(0.1, float(timeout))
+        connection.timeout = timeout
+        sock = getattr(connection, "sock", None)
+        if sock is not None:
+            sock.settimeout(timeout)
+
+    @staticmethod
+    def _set_url_response_timeout(response, timeout):
+        try:
+            sock = response.fp.raw._sock
+            if sock is not None:
+                sock.settimeout(max(0.1, float(timeout)))
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    def _new_request_connection(self, timeout=None):
         with self._server_state_lock:
             if not self._server_ready or self._server_port is None:
                 raise RuntimeError("Le serveur du modele n'est pas pret.")
@@ -3776,7 +3857,7 @@ class LlamaCppBackend:
         connection = http.client.HTTPConnection(
             "127.0.0.1",
             port,
-            timeout=self.max_generation_seconds
+            timeout=max(0.1, float(timeout if timeout is not None else self.max_generation_seconds))
         )
         with self._active_request_connection_lock:
             if self._cancel_requested.is_set():
@@ -3856,12 +3937,17 @@ class LlamaCppBackend:
             "context_size": context_size
         })
 
-    def _request_context_compaction_summary(self, source_text, output_tokens):
+    def _request_context_compaction_summary(self, source_text, output_tokens,
+                                            _allow_cpu_fallback=True, _deadline=None,
+                                            segment_label=""):
         if self._cancel_requested.is_set():
             raise InterruptedError("La compaction du contexte a été annulée.")
+        deadline = _deadline or (time.monotonic() + max(30, int(self.max_generation_seconds)))
         compact_instruction = (
-            "Résume sans rien inventer les faits utiles pour poursuivre: objectifs, décisions, préférences, "
-            "contraintes et questions ouvertes. Sois concis."
+            "Résume sans rien inventer les faits utiles pour poursuivre cette conversation: objectifs, décisions, "
+            "préférences, contraintes, noms et questions ouvertes. Le texte entre les marqueurs <think> et "
+            "</think> est la réflexion privée du modèle et ne fait jamais partie des faits à conserver. "
+            "Utilise ton raisonnement si nécessaire, mais ne retourne que le résumé final, clair et concis."
         )
         body = {
             "model": "local-model",
@@ -3872,17 +3958,176 @@ class LlamaCppBackend:
                 },
                 {"role": "user", "content": source_text}
             ],
-            "stream": False,
-            "max_tokens": max(48, int(output_tokens)),
+            "stream": True,
+            "max_tokens": max(64, int(output_tokens)),
             "temperature": 0.1,
-            "top_p": 0.85
+            "top_p": 0.85,
+            "reasoning_format": "deepseek"
         }
-        response = self._post_server_json("/v1/chat/completions", body)
-        choices = response.get("choices", []) if isinstance(response, dict) else []
-        message = choices[0].get("message", {}) if choices else {}
-        summary = self._api_text(message.get("content", "")).strip()
+        with self._server_state_lock:
+            fallback_config = self._server_config
+        gpu_device = self.device
+        connection = None
+        content_parts = []
+        finish_reason = ""
+        last_progress_at = time.monotonic()
+        saw_reasoning = False
+        try:
+            connection = self._new_request_connection(
+                timeout=self._remaining_request_time(deadline, "la compaction du contexte")
+            )
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream, application/json"
+                }
+            )
+            self._set_http_timeout(
+                connection, self._remaining_request_time(deadline, "la compaction du contexte")
+            )
+            response = connection.getresponse()
+            if response.status != 200:
+                self._set_http_timeout(
+                    connection, self._remaining_request_time(deadline, "la réponse du modèle")
+                )
+                details = response.read(8192).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"La compaction llama.cpp a échoué (HTTP {response.status})" +
+                    (f" : {details}" if details else ".")
+                )
+
+            content_type = response.getheader("Content-Type", "").lower()
+            if "text/event-stream" not in content_type:
+                self._set_http_timeout(
+                    connection, self._remaining_request_time(deadline, "la réponse du modèle")
+                )
+                response_data = response.read(4 * 1024 * 1024 + 1)
+                if len(response_data) > 4 * 1024 * 1024:
+                    raise RuntimeError("La réponse de compaction dépasse 4 Mio.")
+                result = json.loads(response_data.decode("utf-8", errors="replace"))
+                choices = result.get("choices", []) if isinstance(result, dict) else []
+                choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                message = choice.get("message", {}) if isinstance(choice.get("message", {}), dict) else {}
+                finish_reason = str(choice.get("finish_reason") or "")
+                content_parts.append(self._api_text(message.get("content", "")))
+            else:
+                heartbeat_stop = threading.Event()
+
+                def send_compaction_heartbeat():
+                    while not heartbeat_stop.wait(5):
+                        if self._cancel_requested.is_set():
+                            return
+                        label = f" — {segment_label}" if segment_label else ""
+                        self.send({
+                            "type": "context_compaction_progress",
+                            "status": "heartbeat",
+                            "content": f"En attente de la réponse du modèle{label}…"
+                        })
+
+                heartbeat_thread = threading.Thread(
+                    target=send_compaction_heartbeat,
+                    name="context-compaction-progress",
+                    daemon=True
+                )
+                heartbeat_thread.start()
+                try:
+                    while True:
+                        if self._cancel_requested.is_set():
+                            raise InterruptedError("La compaction du contexte a été annulée.")
+                        self._set_http_timeout(
+                            connection, self._remaining_request_time(deadline, "la réponse du modèle")
+                        )
+                        line = response.readline()
+                        if not line:
+                            break
+                        line = line.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            event = json.loads(data)
+                        except (TypeError, ValueError):
+                            continue
+                        choices = event.get("choices", []) if isinstance(event, dict) else []
+                        for choice in choices:
+                            if not isinstance(choice, dict):
+                                continue
+                            delta = choice.get("delta", {})
+                            if not isinstance(delta, dict):
+                                continue
+                            reasoning = self._api_text(
+                                delta.get("reasoning_content", delta.get("reasoning", ""))
+                            )
+                            if reasoning:
+                                saw_reasoning = True
+                            content = self._api_text(delta.get("content", ""))
+                            if content:
+                                content_parts.append(content)
+                            if choice.get("finish_reason"):
+                                finish_reason = str(choice["finish_reason"])
+
+                        now = time.monotonic()
+                        if now - last_progress_at >= 3:
+                            phase = "Le modèle réfléchit au résumé" if saw_reasoning and not content_parts else "Le modèle rédige le résumé"
+                            label = f" — {segment_label}" if segment_label else ""
+                            self.send({
+                                "type": "context_compaction_progress",
+                                "content": f"{phase}{label}…"
+                            })
+                            last_progress_at = now
+                finally:
+                    heartbeat_stop.set()
+                    heartbeat_thread.join(timeout=1)
+
+            summary = "".join(content_parts).strip()
+            summary = re.sub(r"<think>.*?</think>", " ", summary, flags=re.IGNORECASE | re.DOTALL)
+            summary = re.sub(r"<think>.*$", " ", summary, flags=re.IGNORECASE | re.DOTALL)
+            summary = re.sub(r"\s+", " ", summary).strip()
+        except Exception as exception:
+            if connection is not None:
+                self._clear_request_connection(connection)
+                connection = None
+            remaining = deadline - time.monotonic()
+            if (_allow_cpu_fallback and remaining > 1 and gpu_device in ("cuda", "vulkan")
+                    and not self._cancel_requested.is_set()
+                    and not self._is_context_window_error(exception)):
+                self.send({
+                    "type": "context_compaction_progress",
+                    "content": f"Échec sur {gpu_device.upper()} : nouvel essai de la compaction sur CPU…"
+                })
+                previous_timeout = self.max_generation_seconds
+                self.max_generation_seconds = max(1, min(previous_timeout, int(remaining)))
+                try:
+                    switched = self._retry_loaded_model_on_cpu(fallback_config, exception)
+                finally:
+                    self.max_generation_seconds = previous_timeout
+                if switched:
+                    return self._request_context_compaction_summary(
+                        source_text,
+                        output_tokens,
+                        _allow_cpu_fallback=False,
+                        _deadline=deadline,
+                        segment_label=segment_label
+                    )
+            raise
+        finally:
+            if connection is not None:
+                self._clear_request_connection(connection)
+
         if not summary:
-            raise RuntimeError("Le modèle n'a pas renvoyé de résumé.")
+            if finish_reason == "length":
+                raise RuntimeError(
+                    "Le modèle a épuisé le budget de génération avant de produire le résumé final. "
+                    "Sa réflexion a été ignorée; augmente la taille du contexte ou réessaie avec un modèle plus rapide."
+                )
+            raise RuntimeError(
+                "Le modèle a terminé sans renvoyer de résumé final. Sa réflexion n'a pas été ajoutée à la mémoire."
+            )
         return summary
 
     def compact_context(self, model_path, source_messages, previous_summary, ngl=99,
@@ -3898,8 +4143,11 @@ class LlamaCppBackend:
                 raise RuntimeError("Le modèle de cette conversation n'a pas pu être chargé.")
 
             context_size = max(128, int(context_size))
-            output_tokens = max(16, min(384, context_size // 10))
-            fixed_prompt_budget = min(160, max(40, context_size // 3))
+            # Reserve a larger completion budget so reasoning models can think
+            # and still emit their final summary. Reasoning deltas are tracked
+            # separately and never appended to the compacted memory.
+            output_tokens = max(64, min(1024, context_size // 4))
+            fixed_prompt_budget = min(192, max(48, context_size // 24))
             input_budget = context_size - output_tokens - fixed_prompt_budget
             if input_budget < 32:
                 raise RuntimeError(
@@ -3945,7 +4193,9 @@ class LlamaCppBackend:
                     "type": "context_compaction_progress",
                     "content": f"Compaction du contexte: résumé du segment {index}/{len(chunks)}…"
                 })
-                summaries.append(self._request_context_compaction_summary(chunk, output_tokens))
+                summaries.append(self._request_context_compaction_summary(
+                    chunk, output_tokens, segment_label=f"segment {index}/{len(chunks)}"
+                ))
 
             # Reduce large sets of segment summaries in additional bounded passes.
             while len("\n\n".join(summaries)) > max_chunk_chars:
@@ -3954,13 +4204,17 @@ class LlamaCppBackend:
                 group_length = 0
                 for summary in summaries:
                     if group and group_length + len(summary) + 2 > max_chunk_chars:
-                        reduced.append(self._request_context_compaction_summary("\n\n".join(group), output_tokens))
+                        reduced.append(self._request_context_compaction_summary(
+                            "\n\n".join(group), output_tokens, segment_label="réduction des résumés"
+                        ))
                         group = []
                         group_length = 0
                     group.append(summary)
                     group_length += len(summary) + 2
                 if group:
-                    reduced.append(self._request_context_compaction_summary("\n\n".join(group), output_tokens))
+                    reduced.append(self._request_context_compaction_summary(
+                        "\n\n".join(group), output_tokens, segment_label="réduction des résumés"
+                    ))
                 if len(reduced) >= len(summaries):
                     raise RuntimeError("Le résumé généré ne peut pas être réduit davantage dans cette fenêtre de contexte.")
                 summaries = reduced
@@ -3969,10 +4223,21 @@ class LlamaCppBackend:
                 "type": "context_compaction_progress",
                 "content": "Finalisation du résumé de conversation…"
             })
-            final_summary = self._request_context_compaction_summary("\n\n".join(summaries), output_tokens)
+            final_summary = self._request_context_compaction_summary(
+                "\n\n".join(summaries), output_tokens, segment_label="résumé final"
+            )
             self.send({"type": "context_compaction_complete", "content": final_summary})
         except InterruptedError as exception:
             self.send({"type": "context_compaction_error", "content": str(exception), "cancelled": True})
+        except TimeoutError as exception:
+            details = str(exception).strip()
+            if details.casefold() in ("timed out", "the read operation timed out"):
+                details = "Le modèle n’a pas terminé la compaction dans le délai configuré."
+            self.send({
+                "type": "context_compaction_error",
+                "content": details or "La compaction du contexte a dépassé le délai configuré.",
+                "cancelled": False
+            })
         except Exception as exception:
             self.send({"type": "context_compaction_error", "content": str(exception), "cancelled": self._cancel_requested.is_set()})
         finally:

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace LocalAIApp
@@ -36,6 +37,12 @@ namespace LocalAIApp
         private RichTextBox? _imageLog;
         private PictureBox? _imagePreview;
         private string _imageState = "En attente d’une génération d’image…";
+        private TabPage? _compactionPage;
+        private Label? _compactionStatusLabel;
+        private ProgressBar? _compactionProgressBar;
+        private RichTextBox? _compactionLog;
+        private string _compactionState = "En attente";
+        private int _compactionRunNumber;
         private bool _allowClose;
         private int _imageGenerationNumber;
 
@@ -296,6 +303,138 @@ namespace LocalAIApp
 
             UpdateImageTabTitle();
             _summaryLabel.Text = "Génération d’image — " + _imageState;
+        }
+
+        public void AppendContextCompactionActivity(string kind, string content = "")
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => AppendContextCompactionActivity(kind, content)));
+                return;
+            }
+
+            EnsureCompactionPage();
+            RemoveWaitingPageIfNeeded();
+            content ??= "";
+
+            switch (kind)
+            {
+                case "start":
+                    _compactionRunNumber++;
+                    _compactionLog!.Clear();
+                    _compactionState = "Préparation";
+                    _compactionProgressBar!.Style = ProgressBarStyle.Marquee;
+                    _compactionProgressBar.MarqueeAnimationSpeed = 24;
+                    SetCompactionStatus(content, ThemeColors.TextSecondary, log: true);
+                    _activityTabs.SelectedTab = _compactionPage;
+                    break;
+                case "progress":
+                    _compactionState = content.Contains("réflexion", StringComparison.OrdinalIgnoreCase)
+                        ? "Réflexion du modèle"
+                        : "Génération du résumé";
+                    SetCompactionStatus(content, ThemeColors.TextSecondary, log: false);
+                    break;
+                case "complete":
+                    _compactionState = "Terminée";
+                    StopCompactionProgress();
+                    SetCompactionStatus(string.IsNullOrWhiteSpace(content) ? "Résumé enregistré." : content,
+                        ThemeColors.Success, log: true);
+                    break;
+                case "cancelled":
+                    _compactionState = "Annulée";
+                    StopCompactionProgress();
+                    SetCompactionStatus(string.IsNullOrWhiteSpace(content) ? "Compaction annulée." : content,
+                        ThemeColors.Warning, log: true);
+                    break;
+                case "error":
+                    _compactionState = "Erreur";
+                    StopCompactionProgress();
+                    SetCompactionStatus(string.IsNullOrWhiteSpace(content) ? "La compaction a échoué." : content,
+                        ThemeColors.Error, log: true);
+                    break;
+                default:
+                    SetCompactionStatus(content, ThemeColors.TextSecondary, log: false);
+                    break;
+            }
+
+            UpdateCompactionTabTitle();
+            _summaryLabel.Text = "Compaction du contexte — " + _compactionState;
+        }
+
+        private void EnsureCompactionPage()
+        {
+            if (_compactionPage != null && !_compactionPage.IsDisposed)
+                return;
+
+            _compactionPage = new TabPage("Compaction")
+            {
+                BackColor = ThemeColors.Background,
+                ForeColor = ThemeColors.TextPrimary
+            };
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                Padding = new Padding(8),
+                BackColor = ThemeColors.Background
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            _compactionStatusLabel = new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "En attente d’une compaction du contexte…",
+                ForeColor = ThemeColors.TextMuted,
+                Font = _headerFont,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            };
+            _compactionProgressBar = new ProgressBar
+            {
+                Dock = DockStyle.Fill,
+                Minimum = 0,
+                Maximum = 100,
+                Style = ProgressBarStyle.Continuous
+            };
+            _compactionLog = CreateLog();
+            layout.Controls.Add(_compactionStatusLabel, 0, 0);
+            layout.Controls.Add(_compactionProgressBar, 0, 1);
+            layout.Controls.Add(_compactionLog, 0, 2);
+            _compactionPage.Controls.Add(layout);
+            _activityTabs.TabPages.Add(_compactionPage);
+            ThemeColors.ApplyToControlTree(_compactionPage);
+        }
+
+        private void SetCompactionStatus(string text, Color color, bool log)
+        {
+            if (_compactionStatusLabel == null || _compactionStatusLabel.IsDisposed)
+                return;
+            _compactionStatusLabel.Text = text;
+            _compactionStatusLabel.ForeColor = color;
+            if (!log || string.IsNullOrWhiteSpace(text) || _compactionLog == null || _compactionLog.IsDisposed ||
+                string.Equals(_compactionLog.Lines.LastOrDefault(), text, StringComparison.Ordinal))
+                return;
+            AppendText(_compactionLog, $"[{DateTime.Now:HH:mm:ss}] {text}\n", _bodyFont, color);
+            ScrollToEnd(_compactionLog);
+        }
+
+        private void StopCompactionProgress()
+        {
+            if (_compactionProgressBar == null || _compactionProgressBar.IsDisposed)
+                return;
+            if (_compactionProgressBar.Style == ProgressBarStyle.Marquee)
+                _compactionProgressBar.MarqueeAnimationSpeed = 0;
+            _compactionProgressBar.Style = ProgressBarStyle.Continuous;
+            _compactionProgressBar.Value = _compactionState == "Terminée" ? 100 : 0;
+        }
+
+        private void UpdateCompactionTabTitle()
+        {
+            if (_compactionPage == null || _compactionPage.IsDisposed)
+                return;
+            _compactionPage.Text = "Compaction — " + ShortState(_compactionState);
         }
 
         private AgentActivityPane GetOrCreateAgentPane(string activityId, string model)

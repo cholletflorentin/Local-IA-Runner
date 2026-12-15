@@ -67,6 +67,8 @@ namespace LocalAIApp
         private readonly object _voiceRecordingLock = new();
         private WaveOutEvent? _voicePlaybackOutput;
         private AudioFileReader? _voicePlaybackReader;
+        private System.Threading.Timer? _speechWatchdog;
+        private int? _speechWatchdogMessageIndex;
         private string _pendingBackendError = "";
         private bool _imageGenerationActive = false;
         private string _selectedModelName = "";
@@ -1427,6 +1429,15 @@ namespace LocalAIApp
                 return;
             }
 
+            if (_pendingSpeechMessages.Count > 0)
+            {
+                if (_pendingSpeechMessages.ContainsKey(messageIndex))
+                    return;
+                _chatPanel.SetSpeechPending(messageIndex, false);
+                _chatPanel.AddSystemMessage("Une autre réponse est déjà en cours de lecture vocale.", MessageType.Info);
+                return;
+            }
+
             var existingAudio = message.Attachments?.FirstOrDefault(attachment =>
                 string.Equals(attachment.Kind, "audio", StringComparison.OrdinalIgnoreCase) &&
                 File.Exists(attachment.Path));
@@ -1455,6 +1466,7 @@ namespace LocalAIApp
                 _pendingSpeechMessages[messageIndex] = message;
                 _speechAutoPlayMessageIndices.Add(messageIndex);
                 _chatPanel.SetSpeechPending(messageIndex, true);
+                StartSpeechWatchdog(messageIndex);
                 _statusBar.SetStatus("Préparation de la lecture vocale Windows…", StatusType.Info);
                 _ = GenerateWindowsSpeechAsync(messageIndex, message);
                 return;
@@ -1465,6 +1477,7 @@ namespace LocalAIApp
             _pendingSpeechMessages[messageIndex] = message;
             _speechAutoPlayMessageIndices.Add(messageIndex);
             _chatPanel.SetSpeechPending(messageIndex, true);
+            StartSpeechWatchdog(messageIndex);
             _statusBar.SetStatus("Génération de la voix avec llama.cpp…", StatusType.Info);
             QueuePythonBackendWrite(JsonConvert.SerializeObject(new
             {
@@ -1497,11 +1510,39 @@ namespace LocalAIApp
                 var outputDirectory = Path.Combine(ChatMediaStorage.Root, "generated", "voice");
                 Directory.CreateDirectory(outputDirectory);
                 outputPath = Path.Combine(outputDirectory, "windows-voice-" + Guid.NewGuid().ToString("N") + ".wav");
-                await Task.Run(() =>
+                await Task.Run(async () =>
                 {
                     using var synthesizer = new SpeechSynthesizer();
+                    var speechCompleted = new TaskCompletionSource<SpeakCompletedEventArgs>(
+                        TaskCreationOptions.RunContinuationsAsynchronously);
+                    EventHandler<SpeakCompletedEventArgs> completedHandler = (_, args) =>
+                        speechCompleted.TrySetResult(args);
+                    synthesizer.SpeakCompleted += completedHandler;
                     synthesizer.SetOutputToWaveFile(outputPath);
-                    synthesizer.Speak(speechText);
+                    try
+                    {
+                        synthesizer.SpeakAsync(speechText);
+                        var timeoutTask = Task.Delay(TimeSpan.FromSeconds(GenerationTimeoutSeconds));
+                        var finished = await Task.WhenAny(speechCompleted.Task, timeoutTask).ConfigureAwait(false);
+                        if (finished != speechCompleted.Task)
+                        {
+                            synthesizer.SpeakAsyncCancelAll();
+                            await Task.WhenAny(speechCompleted.Task, Task.Delay(TimeSpan.FromSeconds(5)))
+                                .ConfigureAwait(false);
+                            throw new TimeoutException("La synthèse vocale Windows a dépassé le délai configuré.");
+                        }
+
+                        var result = await speechCompleted.Task.ConfigureAwait(false);
+                        if (result.Error != null)
+                            throw new InvalidOperationException("La synthèse vocale Windows a échoué.", result.Error);
+                        if (result.Cancelled)
+                            throw new OperationCanceledException("La synthèse vocale Windows a été annulée.");
+                    }
+                    finally
+                    {
+                        synthesizer.SpeakCompleted -= completedHandler;
+                        synthesizer.SpeakAsyncCancelAll();
+                    }
                 });
                 if (!IsDisposed && IsHandleCreated && !_isClosing)
                     BeginInvoke(new Action(() => CompleteSpeechMessage(new PythonMessage
@@ -1579,7 +1620,9 @@ namespace LocalAIApp
 
         private void CompleteSpeechError(int messageIndex, string error)
         {
-            _pendingSpeechMessages.Remove(messageIndex);
+            if (!_pendingSpeechMessages.Remove(messageIndex))
+                return;
+            StopSpeechWatchdog(messageIndex);
             _speechAutoPlayMessageIndices.Remove(messageIndex);
             _chatPanel.SetSpeechPending(messageIndex, false);
             _chatPanel.AddSystemMessage("La lecture vocale a échoué : " + error, MessageType.Error);
@@ -1590,8 +1633,15 @@ namespace LocalAIApp
         private void CompleteSpeechMessage(PythonMessage message)
         {
             var messageIndex = message.MessageIndex ?? -1;
+            StopSpeechWatchdog(messageIndex);
             if (!_pendingSpeechMessages.Remove(messageIndex, out var targetMessage))
+            {
+                if (!string.IsNullOrWhiteSpace(message.Path))
+                {
+                    try { File.Delete(message.Path); } catch { }
+                }
                 return;
+            }
             var shouldAutoPlay = _speechAutoPlayMessageIndices.Remove(messageIndex);
             _chatPanel.SetSpeechPending(messageIndex, false);
 
@@ -1626,8 +1676,46 @@ namespace LocalAIApp
             }
             catch (Exception exception)
             {
-                CompleteSpeechError(messageIndex, exception.Message);
+                _chatPanel.AddSystemMessage("La lecture vocale a échoué : " + exception.Message, MessageType.Error);
+                if (!_isGenerating)
+                    _statusBar.SetStatus("Lecture vocale échouée", StatusType.Error);
             }
+        }
+
+        private void StartSpeechWatchdog(int messageIndex)
+        {
+            StopSpeechWatchdog(_speechWatchdogMessageIndex ?? -1);
+            _speechWatchdogMessageIndex = messageIndex;
+            var timeout = TimeSpan.FromSeconds(GenerationTimeoutSeconds + 240);
+            _speechWatchdog = new System.Threading.Timer(_ =>
+            {
+                if (IsDisposed || Disposing || !IsHandleCreated)
+                    return;
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (_speechWatchdogMessageIndex != messageIndex ||
+                            !_pendingSpeechMessages.ContainsKey(messageIndex))
+                            return;
+                        QueuePythonBackendWrite("{\"type\":\"cancel\"}");
+                        CompleteSpeechError(
+                            messageIndex,
+                            "La synthèse vocale n’a pas répondu avant le délai configuré. Le modèle a reçu une demande d’arrêt.");
+                    }));
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }, null, timeout, Timeout.InfiniteTimeSpan);
+        }
+
+        private void StopSpeechWatchdog(int messageIndex)
+        {
+            if (_speechWatchdogMessageIndex != messageIndex)
+                return;
+            _speechWatchdog?.Dispose();
+            _speechWatchdog = null;
+            _speechWatchdogMessageIndex = null;
         }
 
         private void OnRefreshModels(object sender, EventArgs e)
@@ -2036,13 +2124,27 @@ namespace LocalAIApp
                             }
                             break;
                         case "context_compaction_progress":
-                            MarkGenerationProgress();
+                            if (!string.Equals(msg.Status, "heartbeat", StringComparison.OrdinalIgnoreCase))
+                                MarkGenerationProgress();
+                            ShowSubagentActivity(activate: false);
+                            _subagentActivityForm?.AppendContextCompactionActivity("progress", msg.Content ?? "Compaction du contexte en cours…");
                             _statusBar.SetStatus(msg.Content ?? "Compaction du contexte en cours…", StatusType.Info);
                             break;
                         case "context_compaction_complete":
+                        {
+                            var compactedSummary = (msg.Content ?? "").Trim();
+                            _subagentActivityForm?.AppendContextCompactionActivity(
+                                "complete",
+                                string.IsNullOrWhiteSpace(compactedSummary)
+                                    ? "Résumé généré et enregistré pour les prochains messages."
+                                    : "Résumé final enregistré pour les prochains messages :\n\n" + compactedSummary);
                             FinishContextCompaction(msg, succeeded: true);
                             break;
+                        }
                         case "context_compaction_error":
+                            _subagentActivityForm?.AppendContextCompactionActivity(
+                                msg.Cancelled ? "cancelled" : "error",
+                                msg.Content ?? "La compaction du contexte a échoué.");
                             FinishContextCompaction(msg, succeeded: false);
                             break;
                         case "stream_start":
@@ -2275,9 +2377,15 @@ namespace LocalAIApp
                             }
                             break;
                         case "tts_start":
-                            if (msg.MessageIndex is int pendingSpeechIndex)
+                            if (msg.MessageIndex is int pendingSpeechIndex &&
+                                _pendingSpeechMessages.ContainsKey(pendingSpeechIndex))
                                 _chatPanel.SetSpeechPending(pendingSpeechIndex, true);
                             _statusBar.SetStatus("Génération de la voix avec llama.cpp…", StatusType.Info);
+                            break;
+                        case "tts_progress":
+                            if (msg.MessageIndex is int activeSpeechIndex &&
+                                _pendingSpeechMessages.ContainsKey(activeSpeechIndex))
+                                _statusBar.SetStatus(msg.Content ?? "Synthèse vocale en cours…", StatusType.Info);
                             break;
                         case "tts_complete":
                             CompleteSpeechMessage(msg);
@@ -3532,12 +3640,12 @@ namespace LocalAIApp
         {
             if (!_isPythonReady)
             {
-                _chatPanel.AddSystemMessage("Le backend local n'est pas prêt pour compacter le contexte.", MessageType.Warning);
+                AbortContextCompactionStart("Le backend local n'est pas prêt pour compacter le contexte.", automatic);
                 return;
             }
             if (string.IsNullOrWhiteSpace(_selectedModelPath) || !File.Exists(_selectedModelPath))
             {
-                _chatPanel.AddSystemMessage("Cette conversation n'a pas de modèle GGUF disponible.", MessageType.Warning);
+                AbortContextCompactionStart("Cette conversation n'a pas de modèle GGUF disponible.", automatic);
                 return;
             }
 
@@ -3562,7 +3670,9 @@ namespace LocalAIApp
 
             if (sourceMessages.Length == 0 && string.IsNullOrWhiteSpace(_currentConversationSummary))
             {
-                _chatPanel.AddSystemMessage("Il n'y a pas encore assez d'ancien contexte à résumer. Les six messages les plus récents sont gardés tels quels.", MessageType.Info);
+                AbortContextCompactionStart(
+                    "Il n'y a pas encore assez d'ancien contexte à résumer. Les échanges récents sont conservés.",
+                    automatic, MessageType.Info);
                 return;
             }
 
@@ -3583,6 +3693,10 @@ namespace LocalAIApp
                 TimeSpan.FromSeconds(GenerationTimeoutSeconds),
                 Timeout.InfiniteTimeSpan);
 
+            ShowSubagentActivity(activate: false);
+            _subagentActivityForm?.AppendContextCompactionActivity(
+                "start", "Résumé des anciens échanges avec " + _selectedModelName + "…");
+
             var request = new
             {
                 type = "compact_context",
@@ -3598,12 +3712,46 @@ namespace LocalAIApp
             QueuePythonBackendWrite(JsonConvert.SerializeObject(request), exception =>
             {
                 if (IsDisposed || Disposing || !IsHandleCreated) return;
-                BeginInvoke(new Action(() => FinishContextCompaction(new PythonMessage
+                BeginInvoke(new Action(() =>
                 {
-                    Type = "context_compaction_error",
-                    Content = "Impossible d'envoyer la demande au backend : " + exception.Message
-                }, succeeded: false)));
+                    var error = "Impossible d'envoyer la demande au backend : " + exception.Message;
+                    _subagentActivityForm?.AppendContextCompactionActivity("error", error);
+                    FinishContextCompaction(new PythonMessage
+                    {
+                        Type = "context_compaction_error",
+                        Content = error
+                    }, succeeded: false);
+                }));
             });
+        }
+
+        private void AbortContextCompactionStart(string reason, bool automatic, MessageType messageType = MessageType.Warning)
+        {
+            if (automatic)
+            {
+                _generationWatchdog?.Dispose();
+                _generationWatchdog = null;
+                _streamRenderTimer.Stop();
+                _isContextCompacting = false;
+                _isGenerating = false;
+                _isStreamingResponse = false;
+                _isCancellingGeneration = false;
+                _generationTimedOut = false;
+                _resumeAfterContextCompaction = false;
+                _automaticContextCompactionAttempted = false;
+                _inputPanel.SetGenerating(false);
+                _inputPanel.SetCancelling(false);
+                if (_contextCompactionRetryMessage is Message retryMessage && _currentConversation.Remove(retryMessage))
+                {
+                    _chatPanel.RenderMessages(_currentConversation);
+                    SaveConversation();
+                }
+                _contextCompactionRetryMessage = null;
+                ApplyPendingUpdateWhenIdle();
+            }
+
+            _statusBar.SetStatus(reason, messageType == MessageType.Warning ? StatusType.Warning : StatusType.Info);
+            _chatPanel.AddSystemMessage(reason, messageType);
         }
 
         private void FinishContextCompaction(PythonMessage message, bool succeeded)
@@ -3612,6 +3760,7 @@ namespace LocalAIApp
                 return;
 
             var cancellationRequested = _isCancellingGeneration || message.Cancelled;
+            var generationTimedOut = _generationTimedOut;
             var resumeAfterCompaction = _resumeAfterContextCompaction;
             _resumeAfterContextCompaction = false;
 
@@ -3651,9 +3800,15 @@ namespace LocalAIApp
             }
             else
             {
-                var cancelled = cancellationRequested;
-                var details = string.IsNullOrWhiteSpace(message.Content) ? "Le modèle n'a pas produit de résumé." : message.Content;
-                _statusBar.SetStatus(cancelled ? "Compaction du contexte annulée" : "Échec de la compaction du contexte",
+                var cancelled = cancellationRequested && !generationTimedOut;
+                var details = generationTimedOut
+                    ? "La compaction a dépassé le délai configuré. Le résumé n’a pas été appliqué; tu peux réessayer avec un modèle plus rapide ou augmenter le délai."
+                    : string.IsNullOrWhiteSpace(message.Content)
+                        ? "Le modèle n'a pas produit de résumé."
+                        : message.Content;
+                _statusBar.SetStatus(
+                    generationTimedOut ? "Délai de compaction dépassé" :
+                    cancelled ? "Compaction du contexte annulée" : "Échec de la compaction du contexte",
                     cancelled ? StatusType.Warning : StatusType.Error);
                 if (_contextCompactionRetryMessage is Message retryMessage && _currentConversation.Remove(retryMessage))
                 {
@@ -3662,7 +3817,8 @@ namespace LocalAIApp
                 }
                 _contextCompactionRetryMessage = null;
                 _automaticContextCompactionAttempted = false;
-                _chatPanel.AddSystemMessage(cancelled ? "Compaction du contexte annulée." : details, cancelled ? MessageType.Info : MessageType.Error);
+                _chatPanel.AddSystemMessage(cancelled ? "Compaction du contexte annulée." : details,
+                    cancelled ? MessageType.Info : MessageType.Error);
             }
 
             if (!succeeded || !resumeAfterCompaction)
