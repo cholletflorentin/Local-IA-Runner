@@ -37,6 +37,7 @@ namespace LocalAIApp
         private readonly Button _browseButton;
         private CancellationTokenSource? _catalogRequest;
         private CancellationTokenSource? _fileRequest;
+        private CancellationTokenSource? _sizeRequest;
         private bool _isDownloading;
         private bool _isCatalogBusy;
 
@@ -184,7 +185,7 @@ namespace LocalAIApp
             header.Controls.Add(new Label
             {
                 Dock = DockStyle.Fill,
-                Text = "Parcours les dépôts GGUF publics et choisis la quantification adaptée à ta machine.",
+                Text = "Seuls les modèles texte compatibles s’affichent; le poids indiqué correspond au GGUF conseillé.",
                 ForeColor = ThemeColors.TextMuted,
                 TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true
@@ -230,6 +231,7 @@ namespace LocalAIApp
             {
                 _catalogRequest?.Cancel();
                 _fileRequest?.Cancel();
+                _sizeRequest?.Cancel();
                 if (_isDownloading && e.CloseReason == CloseReason.UserClosing)
                     CancelRequested?.Invoke();
             };
@@ -431,6 +433,10 @@ namespace LocalAIApp
 
             _catalogRequest?.Cancel();
             _catalogRequest?.Dispose();
+            _sizeRequest?.Cancel();
+            _sizeRequest?.Dispose();
+            _fileRequest?.Cancel();
+            _fileRequest?.Dispose();
             _catalogRequest = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             var token = _catalogRequest.Token;
             _isCatalogBusy = true;
@@ -445,7 +451,7 @@ namespace LocalAIApp
             try
             {
                 var query = _searchTextBox.Text.Trim();
-                var url = "https://huggingface.co/api/models?filter=gguf&sort=downloads&direction=-1&limit=40";
+                var url = "https://huggingface.co/api/models?filter=gguf&sort=downloads&direction=-1&limit=24&expand%5B%5D=tags&expand%5B%5D=pipeline_tag";
                 if (!string.IsNullOrWhiteSpace(query))
                     url += "&search=" + Uri.EscapeDataString(query);
 
@@ -460,6 +466,8 @@ namespace LocalAIApp
                     var id = item.Value<string>("id") ?? item.Value<string>("modelId");
                     if (string.IsNullOrWhiteSpace(id) || !IsValidRepository(id))
                         continue;
+                    if (!IsCompatibleTextModel(item.Value<string>("pipeline_tag"), item["tags"] as JArray))
+                        continue;
 
                     var downloads = ReadLong(item["downloads"]);
                     var likes = ReadLong(item["likes"]);
@@ -467,9 +475,16 @@ namespace LocalAIApp
                 }
 
                 _catalogStatusLabel.Text = _modelList.Items.Count == 0
-                    ? "Aucun modèle GGUF trouvé. Essaie un autre nom ou utilise la saisie manuelle."
-                    : $"{_modelList.Items.Count} modèles · triés par popularité. Sélectionne un dépôt pour voir ses quantifications.";
+                    ? "Aucun modèle texte GGUF compatible trouvé. Essaie un autre nom ou utilise la saisie manuelle."
+                    : $"{_modelList.Items.Count} modèles texte compatibles · lecture du poids conseillé…";
                 _catalogStatusLabel.ForeColor = ThemeColors.TextMuted;
+                if (_modelList.Items.Count > 0)
+                {
+                    var entries = new CatalogModel[_modelList.Items.Count];
+                    _modelList.Items.CopyTo(entries, 0);
+                    _sizeRequest = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+                    _ = PopulateCatalogDetailsAsync(entries, _sizeRequest.Token);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -497,13 +512,20 @@ namespace LocalAIApp
 
             _fileRequest?.Cancel();
             _fileRequest?.Dispose();
-            _fileRequest = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-            var token = _fileRequest.Token;
             _fileComboBox.Items.Clear();
             _fileComboBox.Enabled = false;
             _selectedModelLabel.Text = repository + " — chargement des fichiers…";
             _catalogStatusLabel.Text = "Lecture de la liste des fichiers du dépôt…";
             _catalogStatusLabel.ForeColor = ThemeColors.TextSecondary;
+
+            if (selectedModel.Files is not null)
+            {
+                DisplayModelFiles(selectedModel);
+                return;
+            }
+
+            _fileRequest = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            var token = _fileRequest.Token;
 
             try
             {
@@ -513,35 +535,10 @@ namespace LocalAIApp
 
                 var json = await response.Content.ReadAsStringAsync(token);
                 var model = JObject.Parse(json);
-                var siblings = model["siblings"] as JArray;
-                if (siblings != null)
-                {
-                    foreach (var sibling in siblings)
-                    {
-                        var name = sibling.Value<string>("rfilename");
-                        if (string.IsNullOrWhiteSpace(name) || name.Contains('/') || name.Contains('\\') ||
-                            !string.Equals(Path.GetExtension(name), ".gguf", StringComparison.OrdinalIgnoreCase) ||
-                            name.Contains("mmproj", StringComparison.OrdinalIgnoreCase) ||
-                            Regex.IsMatch(name, @"-\d{5}-of-\d{5}\.gguf$", RegexOptions.IgnoreCase))
-                            continue;
-
-                        _fileComboBox.Items.Add(new HubFile(name, ReadLong(sibling["size"])));
-                    }
-                }
-
-                _selectedModelLabel.Text = repository;
-                if (_fileComboBox.Items.Count > 0)
-                {
-                    _fileComboBox.SelectedIndex = FindRecommendedFileIndex();
-                    _fileComboBox.Enabled = true;
-                    _catalogStatusLabel.Text = $"{_fileComboBox.Items.Count} fichiers GGUF disponibles. Choisis la quantification adaptée à ta mémoire.";
-                    _catalogStatusLabel.ForeColor = ThemeColors.TextMuted;
-                }
-                else
-                {
-                    _catalogStatusLabel.Text = "Aucun fichier GGUF téléchargeable trouvé dans ce dépôt.";
-                    _catalogStatusLabel.ForeColor = ThemeColors.Warning;
-                }
+                selectedModel.Files = GetDownloadableGgufFiles(model["siblings"] as JArray);
+                SetRecommendedFile(selectedModel);
+                selectedModel.SizeLookupComplete = true;
+                DisplayModelFiles(selectedModel);
             }
             catch (OperationCanceledException)
             {
@@ -555,20 +552,35 @@ namespace LocalAIApp
             }
         }
 
-        private int FindRecommendedFileIndex()
+        private void DisplayModelFiles(CatalogModel model)
         {
-            for (var i = 0; i < _fileComboBox.Items.Count; i++)
+            _fileComboBox.Items.Clear();
+            _selectedModelLabel.Text = model.Id;
+            foreach (var file in model.Files ?? new List<HubFile>())
+                _fileComboBox.Items.Add(file);
+
+            if (_fileComboBox.Items.Count > 0)
             {
-                if (_fileComboBox.Items[i] is HubFile file &&
-                    file.Name.Contains("Q4_K_M", StringComparison.OrdinalIgnoreCase))
-                    return i;
+                _fileComboBox.SelectedIndex = FindRecommendedFileIndex(model.Files!);
+                _fileComboBox.Enabled = true;
+                _catalogStatusLabel.Text = $"{_fileComboBox.Items.Count} fichiers GGUF compatibles · poids indiqué pour le fichier conseillé.";
+                _catalogStatusLabel.ForeColor = ThemeColors.TextMuted;
             }
-            for (var i = 0; i < _fileComboBox.Items.Count; i++)
+            else
             {
-                if (_fileComboBox.Items[i] is HubFile file &&
-                    file.Name.Contains("Q4", StringComparison.OrdinalIgnoreCase))
-                    return i;
+                _catalogStatusLabel.Text = "Aucun fichier GGUF texte téléchargeable trouvé dans ce dépôt.";
+                _catalogStatusLabel.ForeColor = ThemeColors.Warning;
             }
+        }
+
+        private static int FindRecommendedFileIndex(IReadOnlyList<HubFile> files)
+        {
+            for (var i = 0; i < files.Count; i++)
+                if (files[i].Name.Contains("Q4_K_M", StringComparison.OrdinalIgnoreCase))
+                    return i;
+            for (var i = 0; i < files.Count; i++)
+                if (files[i].Name.Contains("Q4", StringComparison.OrdinalIgnoreCase))
+                    return i;
             return 0;
         }
 
@@ -795,20 +807,24 @@ namespace LocalAIApp
             }
 
             var left = row.Left + 14;
-            var right = row.Right - 12;
-            var textWidth = Math.Max(80, row.Width - 280);
+            var textWidth = Math.Max(80, row.Width - 28);
             using var modelFont = new Font(Font.FontFamily, 9.5f, FontStyle.Bold);
             using var detailFont = new Font(Font.FontFamily, 8.25f, FontStyle.Regular);
             var modelBounds = new Rectangle(left, row.Top + 8, textWidth, 21);
             TextRenderer.DrawText(graphics, model.Id, modelFont, modelBounds, ThemeColors.TextPrimary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(graphics, "Dépôt GGUF public", detailFont,
-                new Rectangle(left, row.Top + 31, textWidth, 18), ThemeColors.TextMuted,
+            var weightText = model.SizeLookupComplete
+                ? model.RecommendedFile is { Size: > 0 } recommended
+                    ? $"{FormatFileSize(recommended.Size)} · {GetQuantizationLabel(recommended.Name)} conseillé"
+                    : "Poids indisponible"
+                : "Lecture du poids conseillé…";
+            TextRenderer.DrawText(graphics, weightText, detailFont,
+                new Rectangle(left, row.Top + 31, 205, 18), ThemeColors.TextMuted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
             var metrics = $"{FormatCount(model.Downloads)} téléchargements   ·   {FormatCount(model.Likes)} j’aime";
             TextRenderer.DrawText(graphics, metrics, detailFont,
-                new Rectangle(Math.Max(left + 80, right - 230), row.Top + 23, 218, 22), ThemeColors.TextSecondary,
+                new Rectangle(left + 210, row.Top + 23, Math.Max(80, row.Width - 225), 22), ThemeColors.TextSecondary,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             e.DrawFocusRectangle();
         }
@@ -821,6 +837,136 @@ namespace LocalAIApp
 
         private static bool IsValidRepository(string repository) => Regex.IsMatch(repository,
             @"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$");
+
+        private static bool IsCompatibleTextModel(string? pipelineTag, JArray? tags)
+        {
+            static bool IsTextGenerationTask(string value) =>
+                value.Equals("text-generation", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("text2text-generation", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("conversational", StringComparison.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrWhiteSpace(pipelineTag))
+                return IsTextGenerationTask(pipelineTag);
+
+            if (tags is null)
+                return false;
+            foreach (var tag in tags)
+            {
+                var value = tag.Value<string>();
+                if (!string.IsNullOrWhiteSpace(value) && IsTextGenerationTask(value))
+                    return true;
+            }
+            return false;
+        }
+
+        private static List<HubFile> GetDownloadableGgufFiles(JArray? siblings)
+        {
+            var files = new List<HubFile>();
+            if (siblings is null)
+                return files;
+
+            foreach (var sibling in siblings)
+            {
+                var name = sibling.Value<string>("rfilename");
+                if (string.IsNullOrWhiteSpace(name) || name.Contains('/') || name.Contains('\\') ||
+                    !string.Equals(Path.GetExtension(name), ".gguf", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("mmproj", StringComparison.OrdinalIgnoreCase) ||
+                    Regex.IsMatch(name, @"-\d{5}-of-\d{5}\.gguf$", RegexOptions.IgnoreCase))
+                    continue;
+                files.Add(new HubFile(name, ReadLong(sibling["size"])));
+            }
+            return files;
+        }
+
+        private static string GetQuantizationLabel(string filename)
+        {
+            var match = Regex.Match(filename, @"(?:^|[-_.])(Q\d(?:_[A-Z0-9]+)*)", RegexOptions.IgnoreCase);
+            return match.Success ? match.Groups[1].Value : "fichier";
+        }
+
+        private static string FormatFileSize(long bytes) =>
+            $"{(bytes / (1024d * 1024d * 1024d)).ToString("0.##")} Gio";
+
+        private async Task PopulateCatalogDetailsAsync(CatalogModel[] models, CancellationToken cancellationToken)
+        {
+            using var limiter = new SemaphoreSlim(4);
+            var tasks = new List<Task>(models.Length);
+            foreach (var model in models)
+                tasks.Add(LoadCatalogModelDetailsAsync(model, limiter, cancellationToken));
+
+            try
+            {
+                await Task.WhenAll(tasks);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!IsDisposed && _sizeRequest?.Token == cancellationToken)
+                {
+                    _catalogStatusLabel.Text = "Le délai de lecture du poids est dépassé; sélectionne un modèle pour réessayer.";
+                    _catalogStatusLabel.ForeColor = ThemeColors.Warning;
+                }
+                return;
+            }
+
+            if (IsDisposed || cancellationToken.IsCancellationRequested)
+                return;
+
+            void UpdateCatalog()
+            {
+                for (var index = _modelList.Items.Count - 1; index >= 0; index--)
+                    if (_modelList.Items[index] is CatalogModel model && model.Files is { Count: 0 })
+                        _modelList.Items.RemoveAt(index);
+
+                _modelList.Invalidate();
+                _catalogStatusLabel.Text = _modelList.Items.Count == 0
+                    ? "Aucun dépôt trouvé avec un fichier GGUF texte complet téléchargeable."
+                    : $"{_modelList.Items.Count} modèles compatibles · poids affiché pour la quantification conseillée.";
+                _catalogStatusLabel.ForeColor = _modelList.Items.Count == 0 ? ThemeColors.Warning : ThemeColors.TextMuted;
+            }
+
+            if (InvokeRequired)
+                BeginInvoke(new Action(UpdateCatalog));
+            else
+                UpdateCatalog();
+        }
+
+        private async Task LoadCatalogModelDetailsAsync(CatalogModel model, SemaphoreSlim limiter, CancellationToken cancellationToken)
+        {
+            await limiter.WaitAsync(cancellationToken);
+            try
+            {
+                using var response = await HubClient.GetAsync(GetModelInfoUrl(model.Id), HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                if (!response.IsSuccessStatusCode)
+                {
+                    model.SizeLookupComplete = true;
+                    return;
+                }
+
+                var payload = JObject.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+                model.Files = GetDownloadableGgufFiles(payload["siblings"] as JArray);
+                SetRecommendedFile(model);
+                model.SizeLookupComplete = true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                model.SizeLookupComplete = true;
+            }
+            finally
+            {
+                limiter.Release();
+            }
+        }
+
+        private static void SetRecommendedFile(CatalogModel model)
+        {
+            model.RecommendedFile = model.Files is { Count: > 0 }
+                ? model.Files[FindRecommendedFileIndex(model.Files)]
+                : null;
+        }
 
         private static long ReadLong(JToken? token) => long.TryParse(token?.ToString(), out var value) ? value : 0;
 
@@ -906,6 +1052,9 @@ namespace LocalAIApp
             public string Id { get; }
             public long Downloads { get; }
             public long Likes { get; }
+            public List<HubFile>? Files { get; set; }
+            public HubFile? RecommendedFile { get; set; }
+            public bool SizeLookupComplete { get; set; }
 
             public CatalogModel(string id, long downloads, long likes)
             {
@@ -925,7 +1074,7 @@ namespace LocalAIApp
                 Size = size;
             }
 
-            private long Size { get; }
+            public long Size { get; }
 
             public override string ToString()
             {
