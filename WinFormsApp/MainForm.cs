@@ -5823,8 +5823,6 @@ namespace LocalAIApp
     {
         public string Type { get; set; }
         public string Content { get; set; }
-        [JsonProperty("status")]
-        public string Status { get; set; } = "";
         [JsonProperty("source")]
         public string Source { get; set; }
         [JsonProperty("conversation_id")]
