@@ -34,12 +34,21 @@ jobs:
             $releaseListOutput = gh release list --limit 100 --json tagName --repo $env:GITHUB_REPOSITORY 2>&1
             if ($LASTEXITCODE -ne 0) { throw "Unable to list GitHub releases.`n$($releaseListOutput | Out-String)" }
             $releases = @($releaseListOutput | Out-String | ConvertFrom-Json)
-            $versionNumbers = @($releases | ForEach-Object {
-              if ($_.tagName -match '^v1\.0\.(\d+)$') { [int]$Matches[1] }
+            $releaseVersions = @($releases | ForEach-Object {
+              if ($_.tagName -match '^v(\d+)\.(\d+)\.(\d+)$') {
+                [version]::Parse(('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3]))
+              }
             })
-            if ($versionNumbers.Count -eq 0) { $versionNumber = 17 }
-            else { $versionNumber = ($versionNumbers | Measure-Object -Maximum).Maximum + 1 }
-            $version = "1.0.$versionNumber"
+            $latestVersion = $releaseVersions | Sort-Object -Descending | Select-Object -First 1
+            if ($null -eq $latestVersion) {
+              $version = '1.1.0'
+            }
+            elseif ($latestVersion -lt [version]'1.1.0') {
+              $version = '1.1.0'
+            }
+            else {
+              $version = [version]::new($latestVersion.Major, $latestVersion.Minor, $latestVersion.Build + 1).ToString()
+            }
             & .\WinFormsApp\Installer\build-installer.ps1 -AppVersion $version
             if ($LASTEXITCODE -ne 0) { throw "Installer build failed." }
             & .\WinFormsApp\Installer\build-portable.ps1 -AppVersion $version
@@ -102,12 +111,21 @@ jobs:
             "### $releaseSummary`n`n$commitBody"
           }
 
-          $versionNumbers = @($releases | ForEach-Object {
-            if ($_.tagName -match '^v1\.0\.(\d+)$') { [int]$Matches[1] }
+          $releaseVersions = @($releases | ForEach-Object {
+            if ($_.tagName -match '^v(\d+)\.(\d+)\.(\d+)$') {
+              [version]::Parse(('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3]))
+            }
           })
-          if ($versionNumbers.Count -eq 0) { $versionNumber = 17 }
-          else { $versionNumber = ($versionNumbers | Measure-Object -Maximum).Maximum + 1 }
-          $version = "1.0.$versionNumber"
+          $latestVersion = $releaseVersions | Sort-Object -Descending | Select-Object -First 1
+          if ($null -eq $latestVersion) {
+            $version = '1.1.0'
+          }
+          elseif ($latestVersion -lt [version]'1.1.0') {
+            $version = '1.1.0'
+          }
+          else {
+            $version = [version]::new($latestVersion.Major, $latestVersion.Minor, $latestVersion.Build + 1).ToString()
+          }
           $tag = "v$version"
           $installer = "artifacts\installer\LocalIARunner-Setup-x64.exe"
           $portable = "artifacts\portable\LocalIARunner-Portable-x64-$version.zip"

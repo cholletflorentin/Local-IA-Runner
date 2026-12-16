@@ -4198,7 +4198,7 @@ namespace LocalAIApp
             }
             using (var settingsForm = new SettingsForm(_appSettings, _llamaCppVoices))
             {
-                ThemeColors.PrepareWindow(settingsForm, new Size(1000, 850), new Size(820, 680), this);
+                ThemeColors.PrepareWindow(settingsForm, new Size(900, 760), new Size(760, 620), this);
                 if (settingsForm.ShowDialog(this) == DialogResult.OK)
                 {
                     var themeChanged = _appSettings.DarkMode != settingsForm.Settings.DarkMode;
@@ -8079,9 +8079,9 @@ namespace LocalAIApp
             this.Text = "Parametres";
             this.AutoScaleMode = AutoScaleMode.Dpi;
             this.AutoScaleDimensions = new SizeF(96f, 96f);
-            this.ClientSize = new Size(1000, 850);
+            this.ClientSize = new Size(900, 760);
             this.StartPosition = FormStartPosition.CenterParent;
-            this.MinimumSize = new Size(820, 680);
+            this.MinimumSize = new Size(760, 620);
             this.BackColor = ThemeColors.Background;
             this.ForeColor = ThemeColors.TextPrimary;
             this.Font = new Font("Segoe UI", 10f);

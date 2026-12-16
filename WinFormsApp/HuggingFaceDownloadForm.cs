@@ -451,7 +451,7 @@ namespace LocalAIApp
             try
             {
                 var query = _searchTextBox.Text.Trim();
-                var url = "https://huggingface.co/api/models?filter=gguf&sort=downloads&direction=-1&limit=24&expand%5B%5D=tags&expand%5B%5D=pipeline_tag";
+                var url = "https://huggingface.co/api/models?filter=gguf&sort=downloads&direction=-1&limit=24&expand%5B%5D=tags&expand%5B%5D=pipeline_tag&expand%5B%5D=downloads&expand%5B%5D=likes";
                 if (!string.IsNullOrWhiteSpace(query))
                     url += "&search=" + Uri.EscapeDataString(query);
 

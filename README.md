@@ -29,7 +29,7 @@ Application Windows WinForms (.NET 10) pour exécuter des modèles GGUF avec lla
 
 ## Installation
 
-Pour compiler les versions installable et portable depuis les sources, installer le SDK .NET 10 et Inno Setup 6 ou 7, puis lancer `compile.bat` (version `1.0.0` par défaut) ou `compile.bat 1.0.12` pour choisir la version. Le script génère :
+Pour compiler les versions installable et portable depuis les sources, installer le SDK .NET 10 et Inno Setup 6 ou 7, puis lancer `compile.bat` (version `1.1.0` par défaut) ou `compile.bat 1.1.1` pour choisir la version. Le script génère :
 
 - l'installateur `artifacts\installer\LocalIARunner-Setup-x64.exe`;
 - le dossier portable versionné `artifacts\portable\LocalIARunner-Portable-x64-<version>`, à lancer avec `Local IA Runner.exe`;
@@ -41,7 +41,7 @@ Les réponses acceptent un sous-ensemble courant de Markdown : titres, listes, c
 
 Le bouton **Joindre** accepte les images PNG, JPEG, BMP et GIF, l'audio MP3, WAV et FLAC, ainsi que les vidéos MP4, WebM, MOV, MKV, AVI et MPEG. Les pièces jointes sont copiées dans `%APPDATA%\LocalIARunner\ChatMedia` pour rester disponibles au rechargement du chat. Il faut choisir un GGUF multimodal accompagné d'un fichier `.mmproj` compatible; les modèles sans projecteur ne reçoivent pas les fichiers. La vidéo est échantillonnée à une image par seconde. Au premier envoi vidéo, si FFmpeg et FFprobe ne sont pas dans le PATH, l'application télécharge la compilation Windows Essentials, vérifie son empreinte SHA-256 et l'installe dans `%APPDATA%\LocalIARunner\runtime\ffmpeg`. Ce téléchargement à la demande provient des [compilations Windows Gyan.dev](https://www.gyan.dev/ffmpeg/builds/); leur compilation Essentials est distribuée séparément sous licence GPLv3. Les images générées avec l'outil `generate_image` sont montrées directement dans le message de l'assistant.
 
-Le workflow `.github/workflows/release.yml` publie un GitHub Release uniquement sur demande : lancement manuel depuis l'onglet Actions ou commit dont le message commence par `[publish-release]`. Chaque release reçoit une version croissante `1.0.<numéro du build>`, une description basée sur le sujet et le corps du commit de publication, l'installateur ainsi que l'archive portable versionnée. Le manifeste `latest-release.json` est aussi joint à chaque release pour éviter la limite de requêtes de l'API GitHub; une copie est maintenue dans le dépôt. Les compilations locales suppriment les anciennes versions portables après la génération de la nouvelle.
+Le workflow `.github/workflows/release.yml` publie un GitHub Release uniquement sur demande : lancement manuel depuis l'onglet Actions ou commit dont le message commence par `[publish-release]`. La nouvelle série de releases démarre en `1.1.0`, puis incrémente le numéro de correctif à chaque publication, une description basée sur le sujet et le corps du commit de publication, l'installateur ainsi que l'archive portable versionnée. Le manifeste `latest-release.json` est aussi joint à chaque release pour éviter la limite de requêtes de l'API GitHub; une copie est maintenue dans le dépôt. Les compilations locales suppriment les anciennes versions portables après la génération de la nouvelle.
 
 Pour compiler uniquement l'installateur, exécuter :
 

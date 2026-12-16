@@ -3,7 +3,7 @@ chcp 65001 >nul
 title Local IA Runner - Compilation
 cd /d "%~dp0"
 set "APP_VERSION=%~1"
-if not defined APP_VERSION set "APP_VERSION=1.0.0"
+if not defined APP_VERSION set "APP_VERSION=1.1.0"
 
 echo ============================================
 echo  Local IA Runner - Compilation
