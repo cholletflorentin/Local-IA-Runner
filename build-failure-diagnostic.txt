@@ -1,10 +1,9 @@
 ## Build failure details
 
 ```text
-At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:265 char:102
-+ … ) { " Réponse de l’API GitHub : $sdApiError" } else { ' L’API a répon …
-+                                                             ~~~
-Unexpected token 'API' in expression or statement.
-at <ScriptBlock>, D:\a\_temp\3651564c-668c-4768-92c7-9720e0bb7b1a.ps1: line 12
+dotnet publish a échoué avec le code 1
+D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\MainForm.cs(5883,23): error CS0102: The type 'PythonMessage' already contains a definition for 'Status' [D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\LocalAIApp.csproj]
+at <ScriptBlock>, D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1: line 68
+at <ScriptBlock>, D:\a\_temp\6c8f299d-2948-44b7-a6db-9adc8c3308fa.ps1: line 12
 at <ScriptBlock>, <No file>: line 1
 ```
