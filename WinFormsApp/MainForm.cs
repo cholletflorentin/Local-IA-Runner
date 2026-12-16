@@ -95,6 +95,7 @@ namespace LocalAIApp
         private long _contextSegmentGeneratedTokens;
         private int _contextCompactionTargetThroughIndex;
         private bool _isContextCompacting;
+        private bool _contextCompactionOutputStarted;
         private string _contextCompactionModelName = "";
         private bool _automaticContextCompactionAttempted;
         private bool _resumeAfterContextCompaction;
@@ -193,6 +194,7 @@ namespace LocalAIApp
             this.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             this.Size = new Size(1440, 900);
             this.StartPosition = FormStartPosition.CenterScreen;
+            this.WindowState = FormWindowState.Maximized;
             this.MinimumSize = new Size(1040, 680);
             this.BackColor = ThemeColors.Background;
             this.ForeColor = ThemeColors.TextPrimary;
@@ -2244,23 +2246,47 @@ namespace LocalAIApp
                             }
                             break;
                         case "context_compaction_progress":
+                        {
                             MarkGenerationProgress();
-                            if ((msg.Content ?? "").StartsWith(
+                            var compactionProgress = msg.Content ?? "Compaction du contexte en cours…";
+                            var compactionRecovery =
+                                compactionProgress.StartsWith("Échec sur ", StringComparison.OrdinalIgnoreCase) ||
+                                compactionProgress.StartsWith("Le modèle dédié n’a pas pu être chargé", StringComparison.OrdinalIgnoreCase);
+                            if (compactionRecovery)
+                                _contextCompactionOutputStarted = false;
+                            if (compactionProgress.StartsWith(
                                     "Le modèle dédié n’a pas pu être chargé", StringComparison.OrdinalIgnoreCase))
                                 _contextCompactionModelName = _selectedModelName;
-                            _subagentActivityForm?.AppendContextCompactionActivity("progress", msg.Content ?? "Compaction du contexte en cours…");
-                            _statusBar.SetStatus(msg.Content ?? "Compaction du contexte en cours…", StatusType.Info);
+                            if (!string.Equals(msg.Status, "heartbeat", StringComparison.OrdinalIgnoreCase) &&
+                                (!_contextCompactionOutputStarted || compactionRecovery))
+                            {
+                                _subagentActivityForm?.AppendContextCompactionActivity("progress", compactionProgress);
+                                _statusBar.SetStatus(compactionProgress, StatusType.Info);
+                            }
                             break;
+                        }
                         case "context_compaction_delta":
+                        {
                             MarkGenerationProgress();
+                            var firstCompactionOutput = !string.IsNullOrEmpty(msg.Content) && !_contextCompactionOutputStarted;
+                            if (!string.IsNullOrEmpty(msg.Content))
+                                _contextCompactionOutputStarted = true;
                             _subagentActivityForm?.AppendContextCompactionActivity("delta", msg.Content ?? "");
-                            _statusBar.SetStatus("Compaction du contexte — résumé en cours…", StatusType.Info);
+                            if (firstCompactionOutput)
+                                _statusBar.SetStatus("Compaction du contexte — modèle en cours…", StatusType.Info);
                             break;
+                        }
                         case "context_compaction_thinking_delta":
+                        {
                             MarkGenerationProgress();
+                            var firstCompactionOutput = !string.IsNullOrEmpty(msg.Content) && !_contextCompactionOutputStarted;
+                            if (!string.IsNullOrEmpty(msg.Content))
+                                _contextCompactionOutputStarted = true;
                             _subagentActivityForm?.AppendContextCompactionActivity("thinking_delta", msg.Content ?? "");
-                            _statusBar.SetStatus("Compaction du contexte — réflexion du modèle…", StatusType.Info);
+                            if (firstCompactionOutput)
+                                _statusBar.SetStatus("Compaction du contexte — modèle en cours…", StatusType.Info);
                             break;
+                        }
                         case "context_compaction_complete":
                         {
                             _subagentActivityForm?.AppendContextCompactionActivity(
@@ -2466,14 +2492,17 @@ namespace LocalAIApp
                             if (!string.IsNullOrWhiteSpace(downloadedPath))
                             {
                                 var downloadedFolder = Path.GetDirectoryName(downloadedPath) ?? "";
+                                var downloadedModelsRoot = (msg.ModelsRoot ?? "").Trim();
+                                if (string.IsNullOrWhiteSpace(downloadedModelsRoot))
+                                    downloadedModelsRoot = Directory.GetParent(downloadedFolder)?.FullName ?? downloadedFolder;
                                 if (isStarterDownload)
                                 {
                                     _appSettings.DefaultTextModelPath = downloadedPath;
                                     _appSettings.StarterModelOfferDismissed = true;
                                 }
-                                if (string.IsNullOrWhiteSpace(_modelsFolder) && Directory.Exists(downloadedFolder))
+                                if (string.IsNullOrWhiteSpace(_modelsFolder) && Directory.Exists(downloadedModelsRoot))
                                 {
-                                    _modelsFolder = downloadedFolder;
+                                    _modelsFolder = downloadedModelsRoot;
                                     _sidebarPanel.SetModelsFolder(_modelsFolder);
                                     SaveModelsFolder();
                                 }
@@ -3928,6 +3957,7 @@ namespace LocalAIApp
             }
 
             _contextCompactionTargetThroughIndex = targetThroughIndex;
+            _contextCompactionOutputStarted = false;
             _isContextCompacting = true;
             _isGenerating = true;
             _isCancellingGeneration = false;
@@ -4007,6 +4037,7 @@ namespace LocalAIApp
                 _generationWatchdog = null;
                 _streamRenderTimer.Stop();
                 _isContextCompacting = false;
+                _contextCompactionOutputStarted = false;
                 _isGenerating = false;
                 _isStreamingResponse = false;
                 _isCancellingGeneration = false;
@@ -4042,6 +4073,7 @@ namespace LocalAIApp
             _generationWatchdog = null;
             _streamRenderTimer.Stop();
             _isContextCompacting = false;
+            _contextCompactionOutputStarted = false;
             _isGenerating = false;
             _isStreamingResponse = false;
             _isCancellingGeneration = false;
@@ -4166,6 +4198,7 @@ namespace LocalAIApp
             }
             using (var settingsForm = new SettingsForm(_appSettings, _llamaCppVoices))
             {
+                ThemeColors.PrepareWindow(settingsForm, new Size(1000, 850), new Size(820, 680), this);
                 if (settingsForm.ShowDialog(this) == DialogResult.OK)
                 {
                     var themeChanged = _appSettings.DarkMode != settingsForm.Settings.DarkMode;
@@ -4526,6 +4559,7 @@ namespace LocalAIApp
                     CancelGeneration(false);
             };
             ThemeColors.ApplyToControlTree(_modelComparisonForm);
+            ThemeColors.PrepareWindow(_modelComparisonForm, new Size(1280, 850), new Size(900, 640), this);
             _modelComparisonForm.Show(this);
         }
 
@@ -4791,6 +4825,7 @@ namespace LocalAIApp
                 if (ReferenceEquals(_imageGeneratorForm, s))
                     _imageGeneratorForm = null;
             };
+            ThemeColors.PrepareWindow(_imageGeneratorForm, new Size(1400, 900), new Size(960, 680), this);
             _imageGeneratorForm.Show(this);
         }
 
@@ -4813,6 +4848,7 @@ namespace LocalAIApp
                 if (ReferenceEquals(_huggingFaceDownloadForm, s))
                     _huggingFaceDownloadForm = null;
             };
+            ThemeColors.PrepareWindow(_huggingFaceDownloadForm, new Size(1280, 880), new Size(900, 640), this);
             _huggingFaceDownloadForm.Show(this);
         }
 
@@ -4899,6 +4935,7 @@ namespace LocalAIApp
                 if (ReferenceEquals(_forumForm, s))
                     _forumForm = null;
             };
+            ThemeColors.PrepareWindow(_forumForm, new Size(1280, 820), new Size(900, 600), this);
             _forumForm.Show(this);
         }
 
@@ -4918,7 +4955,10 @@ namespace LocalAIApp
             }
 
             if (!_subagentActivityForm.Visible)
+            {
+                ThemeColors.PrepareWindow(_subagentActivityForm, new Size(1300, 880), new Size(900, 620), this);
                 _subagentActivityForm.Show(this);
+            }
             if (activate)
                 _subagentActivityForm.Activate();
         }
@@ -5783,6 +5823,8 @@ namespace LocalAIApp
     {
         public string Type { get; set; }
         public string Content { get; set; }
+        [JsonProperty("status")]
+        public string Status { get; set; } = "";
         [JsonProperty("source")]
         public string Source { get; set; }
         [JsonProperty("conversation_id")]
@@ -5812,6 +5854,8 @@ namespace LocalAIApp
         public string InstallDirectory { get; set; } = "";
         [JsonProperty("size_bytes")]
         public long? SizeBytes { get; set; }
+        [JsonProperty("models_root")]
+        public string ModelsRoot { get; set; } = "";
         [JsonProperty("required_free_space_bytes")]
         public long? RequiredFreeSpaceBytes { get; set; }
         [JsonProperty("asset_names")]
@@ -5897,6 +5941,31 @@ namespace LocalAIApp
         public static Color ScrollBarHover => _darkMode ? Color.FromArgb(0x52, 0x59, 0x67) : Color.FromArgb(0xB9, 0xBF, 0xCA);
 
         public static void SetDarkMode(bool enabled) => _darkMode = enabled;
+
+        public static void PrepareWindow(Form form, Size preferredSize, Size minimumSize, Form? owner = null)
+        {
+            if (form == null)
+                return;
+
+            var workingArea = Screen.FromControl(owner ?? form).WorkingArea;
+            var maxWidth = Math.Max(1, workingArea.Width - 32);
+            var maxHeight = Math.Max(1, workingArea.Height - 48);
+            var minWidth = Math.Min(Math.Max(1, minimumSize.Width), maxWidth);
+            var minHeight = Math.Min(Math.Max(1, minimumSize.Height), maxHeight);
+            var width = Math.Clamp(preferredSize.Width, minWidth, maxWidth);
+            var height = Math.Clamp(preferredSize.Height, minHeight, maxHeight);
+
+            form.MinimumSize = new Size(minWidth, minHeight);
+            form.Size = new Size(width, height);
+            form.StartPosition = FormStartPosition.Manual;
+
+            var anchor = owner?.Bounds ?? workingArea;
+            var x = anchor.Left + (anchor.Width - width) / 2;
+            var y = anchor.Top + (anchor.Height - height) / 2;
+            form.Location = new Point(
+                Math.Clamp(x, workingArea.Left + 8, Math.Max(workingArea.Left + 8, workingArea.Right - width - 8)),
+                Math.Clamp(y, workingArea.Top + 8, Math.Max(workingArea.Top + 8, workingArea.Bottom - height - 8)));
+        }
 
         private static Color MapPaletteColor(Color color)
         {
@@ -8012,14 +8081,14 @@ namespace LocalAIApp
             this.Text = "Parametres";
             this.AutoScaleMode = AutoScaleMode.Dpi;
             this.AutoScaleDimensions = new SizeF(96f, 96f);
-            this.ClientSize = new Size(680, 680);
+            this.ClientSize = new Size(1000, 850);
             this.StartPosition = FormStartPosition.CenterParent;
-            this.MinimumSize = new Size(660, 600);
+            this.MinimumSize = new Size(820, 680);
             this.BackColor = ThemeColors.Background;
             this.ForeColor = ThemeColors.TextPrimary;
             this.Font = new Font("Segoe UI", 10f);
-            this.FormBorderStyle = FormBorderStyle.FixedDialog;
-            this.MaximizeBox = false;
+            this.FormBorderStyle = FormBorderStyle.Sizable;
+            this.MaximizeBox = true;
             this.MinimizeBox = false;
 
             var root = new TableLayoutPanel
@@ -8050,7 +8119,7 @@ namespace LocalAIApp
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Dock = DockStyle.Top,
-                Width = 590,
+                Width = 820,
                 Margin = new Padding(0),
                 Padding = new Padding(0),
                 BackColor = ThemeColors.Background,
@@ -8690,7 +8759,7 @@ namespace LocalAIApp
         private Control CreateSettingCard(string title, string description, Control editor,
                                           bool editorBelowTitle = false, int height = 76)
         {
-            const int cardWidth = 580;
+            const int cardWidth = 800;
             var titleFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
             var descriptionFont = new Font("Segoe UI", 9.5f);
             var editorBelow = editorBelowTitle ||

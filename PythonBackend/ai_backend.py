@@ -3987,10 +3987,13 @@ class LlamaCppBackend:
         saw_reasoning = False
         content_filter_buffer = ""
         in_inline_thinking = False
+        stream_output_started = threading.Event()
 
         def emit_visible_content(text, final=False):
             """Stream thinking separately from summary text so it can never be compacted."""
             nonlocal content_filter_buffer, in_inline_thinking
+            if text:
+                stream_output_started.set()
             content_filter_buffer += str(text or "")
             visible_parts = []
             thinking_parts = []
@@ -4092,7 +4095,7 @@ class LlamaCppBackend:
 
                 def send_compaction_heartbeat():
                     while not heartbeat_stop.wait(5):
-                        if self._cancel_requested.is_set():
+                        if self._cancel_requested.is_set() or stream_output_started.is_set():
                             return
                         label = f" — {segment_label}" if segment_label else ""
                         self.send({
@@ -4138,6 +4141,7 @@ class LlamaCppBackend:
                                 delta.get("reasoning_content", delta.get("reasoning", ""))
                             )
                             if reasoning:
+                                stream_output_started.set()
                                 saw_reasoning = True
                                 self.send({
                                     "type": "context_compaction_thinking_delta",
@@ -4709,7 +4713,7 @@ class LlamaCppBackend:
         )
         if allow_huggingface_download:
             tools.append(
-                'download_huggingface_model : télécharge un fichier GGUF public depuis Hugging Face dans le dossier de modèles de l’application. Indique repo_id au format "auteur/dépôt" et filename avec le nom exact du fichier .gguf; revision est facultatif et vaut main par défaut. Le résultat donne le chemin local exact. Le téléchargement est limité à un fichier GGUF à la fois et ne remplace jamais un fichier existant. Cet outil est indépendant de la recherche Web.\n'
+                'download_huggingface_model : télécharge un fichier GGUF public depuis Hugging Face dans un sous-dossier dédié auteur--dépôt du dossier de modèles de l’application. Indique repo_id au format "auteur/dépôt" et filename avec le nom exact du fichier .gguf; revision est facultatif et vaut main par défaut. Le résultat donne le chemin local exact. Le téléchargement est limité à un fichier GGUF à la fois et ne remplace jamais un fichier existant. Cet outil est indépendant de la recherche Web.\n'
                 '<download_huggingface_model>{"repo_id":"bartowski/Qwen_Qwen3-0.6B-GGUF","filename":"Qwen3-0.6B-Q4_K_M.gguf"}</download_huggingface_model>'
             )
         if allow_web_access:
@@ -6990,7 +6994,11 @@ class LlamaCppBackend:
             models_root = documents / "LocalIARunner" / "Models"
         models_root.mkdir(parents=True, exist_ok=True)
         models_root = models_root.resolve()
-        destination = models_root / filename
+        owner_name, repository_name = repo_id.split("/", 1)
+        model_folder = models_root / f"{owner_name}--{repository_name}"
+        model_folder.mkdir(parents=True, exist_ok=True)
+        model_folder = model_folder.resolve()
+        destination = model_folder / filename
         if destination.exists():
             if not destination.is_file():
                 raise FileExistsError(f"Un dossier utilise déjà le nom {filename}.")
@@ -7000,13 +7008,15 @@ class LlamaCppBackend:
                 "repo_id": repo_id,
                 "filename": filename,
                 "path": str(destination),
+                "models_root": str(models_root),
                 "size_bytes": destination.stat().st_size
             }
             if notify_complete:
                 self.send({
                     "type": "huggingface_model_download_complete",
                     "content": f"Le modèle existe déjà : {destination}",
-                    "model_path": str(destination)
+                    "model_path": str(destination),
+                    "models_root": str(models_root)
                 })
             return json.dumps(result, ensure_ascii=False)
 
@@ -7033,7 +7043,7 @@ class LlamaCppBackend:
 
         redirect_tracker = HuggingFaceRedirectTracker()
         opener = urllib.request.build_opener(redirect_tracker)
-        temporary_path = models_root / f".{filename}.{uuid.uuid4().hex}.download"
+        temporary_path = model_folder / f".{filename}.{uuid.uuid4().hex}.download"
         downloaded = 0
         total = 0
         last_progress_at = 0.0
@@ -7047,7 +7057,7 @@ class LlamaCppBackend:
                     total = 0
                 if total > MAX_HUGGINGFACE_MODEL_BYTES:
                     raise ValueError("Le fichier Hugging Face dépasse la limite de 100 Gio.")
-                free_bytes = shutil.disk_usage(models_root).free
+                free_bytes = shutil.disk_usage(model_folder).free
                 if total and free_bytes < total + MIN_FREE_DISK_AFTER_MODEL_DOWNLOAD:
                     raise OSError(
                         "Espace disque insuffisant : il faut garder au moins 512 Mio libres après le téléchargement."
@@ -7079,7 +7089,7 @@ class LlamaCppBackend:
                         if downloaded > MAX_HUGGINGFACE_MODEL_BYTES:
                             raise ValueError("Le fichier Hugging Face dépasse la limite de 100 Gio.")
                         if downloaded % (256 * 1024 * 1024) < len(chunk):
-                            if shutil.disk_usage(models_root).free < MIN_FREE_DISK_AFTER_MODEL_DOWNLOAD:
+                            if shutil.disk_usage(model_folder).free < MIN_FREE_DISK_AFTER_MODEL_DOWNLOAD:
                                 raise OSError("Téléchargement arrêté pour préserver au moins 512 Mio d’espace disque libre.")
                         percent = int(downloaded * 100 / total) if total else -1
                         now = time.monotonic()
@@ -7116,13 +7126,15 @@ class LlamaCppBackend:
                 "revision": revision,
                 "filename": filename,
                 "path": str(destination),
+                "models_root": str(models_root),
                 "size_bytes": downloaded
             }
             if notify_complete:
                 self.send({
                     "type": "huggingface_model_download_complete",
                     "content": f"Modèle téléchargé depuis Hugging Face : {destination}",
-                    "model_path": str(destination)
+                    "model_path": str(destination),
+                    "models_root": str(models_root)
                 })
             return json.dumps(result, ensure_ascii=False)
         except Exception as exception:
@@ -7179,7 +7191,8 @@ class LlamaCppBackend:
         self.send({
             "type": "huggingface_model_download_complete",
             "content": "Modèle prêt dans le dossier de modèles : " + model_path,
-            "model_path": model_path
+            "model_path": model_path,
+            "models_root": str((result or {}).get("models_root", ""))
         })
 
     @staticmethod

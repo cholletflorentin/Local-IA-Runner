@@ -45,6 +45,7 @@ namespace LocalAIApp
         private int _compactionRunNumber;
         private bool _compactionStreamStarted;
         private bool _compactionThinkingStarted;
+        private bool _compactionPhaseLocked;
         private bool _allowClose;
         private int _imageGenerationNumber;
 
@@ -328,6 +329,7 @@ namespace LocalAIApp
                     _compactionLog!.Clear();
                     _compactionStreamStarted = false;
                     _compactionThinkingStarted = false;
+                    _compactionPhaseLocked = false;
                     _compactionState = "Préparation";
                     _compactionProgressBar!.Style = ProgressBarStyle.Marquee;
                     _compactionProgressBar.MarqueeAnimationSpeed = 24;
@@ -335,6 +337,13 @@ namespace LocalAIApp
                     _activityTabs.SelectedTab = _compactionPage;
                     break;
                 case "progress":
+                {
+                    var isRecovery = content.StartsWith("Échec sur ", StringComparison.OrdinalIgnoreCase) ||
+                        content.StartsWith("Le modèle dédié n’a pas pu être chargé", StringComparison.OrdinalIgnoreCase);
+                    if ((_compactionStreamStarted || _compactionThinkingStarted) && !isRecovery)
+                        break;
+                    if (isRecovery)
+                        _compactionPhaseLocked = false;
                     _compactionState = content.Contains("réflexion", StringComparison.OrdinalIgnoreCase)
                         ? "Réflexion du modèle"
                         : content.Contains("chargement", StringComparison.OrdinalIgnoreCase) ||
@@ -343,12 +352,17 @@ namespace LocalAIApp
                             : "Génération du résumé";
                     SetCompactionStatus(content, ThemeColors.TextSecondary, log: false);
                     break;
+                }
                 case "thinking_delta":
-                    _compactionState = "Réflexion du modèle";
-                    if (_compactionStatusLabel != null && !_compactionStatusLabel.IsDisposed)
+                    if (!string.IsNullOrEmpty(content) && !_compactionPhaseLocked)
                     {
-                        _compactionStatusLabel.Text = "Le modèle réfléchit à la compaction…";
-                        _compactionStatusLabel.ForeColor = ThemeColors.TextMuted;
+                        _compactionPhaseLocked = true;
+                        _compactionState = "Compaction en cours";
+                        if (_compactionStatusLabel != null && !_compactionStatusLabel.IsDisposed)
+                        {
+                            _compactionStatusLabel.Text = "Le modèle travaille à la compaction…";
+                            _compactionStatusLabel.ForeColor = ThemeColors.TextSecondary;
+                        }
                     }
                     if (!string.IsNullOrEmpty(content) && _compactionLog != null && !_compactionLog.IsDisposed)
                     {
@@ -364,11 +378,15 @@ namespace LocalAIApp
                     }
                     break;
                 case "delta":
-                    _compactionState = "Génération du résumé";
-                    if (_compactionStatusLabel != null && !_compactionStatusLabel.IsDisposed)
+                    if (!string.IsNullOrEmpty(content) && !_compactionPhaseLocked)
                     {
-                        _compactionStatusLabel.Text = "Le modèle rédige le résumé en direct…";
-                        _compactionStatusLabel.ForeColor = ThemeColors.TextSecondary;
+                        _compactionPhaseLocked = true;
+                        _compactionState = "Compaction en cours";
+                        if (_compactionStatusLabel != null && !_compactionStatusLabel.IsDisposed)
+                        {
+                            _compactionStatusLabel.Text = "Le modèle travaille à la compaction…";
+                            _compactionStatusLabel.ForeColor = ThemeColors.TextSecondary;
+                        }
                     }
                     if (!string.IsNullOrEmpty(content) && _compactionLog != null && !_compactionLog.IsDisposed)
                     {
