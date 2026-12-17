@@ -7064,8 +7064,6 @@ namespace LocalAIApp
             _sendBtn.Visible = !_voiceInputEnabled;
             if (!_voiceInputEnabled)
                 _cancelEditBtn.Visible = _isEditingMessage;
-            if (_inputLayout.RowStyles.Count > 1)
-                _inputLayout.RowStyles[1].Height = _voiceInputEnabled ? 62F : 94F;
         }
 
         public void SetVoiceRecording(bool recording, string? status = null)
