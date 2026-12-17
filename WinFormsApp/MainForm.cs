@@ -249,7 +249,7 @@ namespace LocalAIApp
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
             chatLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            chatLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 260F));
+            chatLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 152F));
 
             var comparisonToolbar = new FlowLayoutPanel
             {
@@ -290,6 +290,14 @@ namespace LocalAIApp
             _inputPanel = new InputPanel { Dock = DockStyle.Fill, Margin = new Padding(0) };
             _inputPanel.SendClicked += OnSendMessage;
             _inputPanel.CancelClicked += OnCancelGeneration;
+            _inputPanel.PreferredLayoutHeightChanged += (_, _) =>
+            {
+                if (chatLayout.RowStyles.Count > 1)
+                {
+                    chatLayout.RowStyles[1].Height = _inputPanel.PreferredLayoutHeight;
+                    chatLayout.PerformLayout();
+                }
+            };
             _inputPanel.QueuedMessageRemoveRequested += OnQueuedMessageRemoveRequested;
             _inputPanel.SendQueuedNextRequested += OnSendQueuedNextRequested;
             _inputPanel.MessageEditCancelled += OnMessageEditCancelled;
@@ -6605,6 +6613,7 @@ namespace LocalAIApp
         public event EventHandler? VoiceRecordClicked;
         public event Action<int>? QueuedMessageRemoveRequested;
         public event EventHandler? SendQueuedNextRequested;
+        public event EventHandler? PreferredLayoutHeightChanged;
 
         private ModernTextBox _inputBox;
         private Panel _voicePanel;
@@ -6666,7 +6675,7 @@ namespace LocalAIApp
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 94F));
 
             _inputBox = new ModernTextBox
@@ -6923,6 +6932,12 @@ namespace LocalAIApp
             Controls.Add(layout);
         }
 
+        public int PreferredLayoutHeight =>
+            Padding.Vertical + (int)Math.Ceiling(
+                _inputLayout.RowStyles[0].Height +
+                _inputLayout.RowStyles[1].Height +
+                _inputLayout.RowStyles[2].Height);
+
         public void SetReady(bool ready)
         {
             _ready = ready;
@@ -7066,6 +7081,7 @@ namespace LocalAIApp
                 _inputLayout.RowStyles[0].Height = _voiceInputEnabled ? 106F : 40F;
             if (!_voiceInputEnabled)
                 _cancelEditBtn.Visible = _isEditingMessage;
+            PreferredLayoutHeightChanged?.Invoke(this, EventArgs.Empty);
         }
 
         public void SetVoiceRecording(bool recording, string? status = null)
@@ -7296,6 +7312,7 @@ namespace LocalAIApp
                 ? "File d’attente"
                 : $"File d’attente ({_queuedMessageCount}) · envoi automatique après la réponse";
             _queuedMessagesPanel.Visible = _queuedMessageCount > 0;
+            _inputLayout.RowStyles[1].Height = _queuedMessageCount > 0 ? 68F : 0F;
 
             _queuedMessagesList.SuspendLayout();
             _queuedMessagesList.Controls.Clear();
@@ -7346,6 +7363,7 @@ namespace LocalAIApp
             }
             _queuedMessagesList.ResumeLayout(true);
             UpdateInteractionState();
+            PreferredLayoutHeightChanged?.Invoke(this, EventArgs.Empty);
         }
 
         private void UpdateInteractionState()
