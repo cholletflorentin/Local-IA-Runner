@@ -179,7 +179,7 @@ namespace LocalAIApp
                 BackColor = ThemeColors.Background,
                 Margin = new Padding(0)
             };
-            header.RowStyles.Add(new RowStyle(SizeType.Absolute, 33));
+            header.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
             header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             header.Controls.Add(title, 0, 0);
             header.Controls.Add(new Label
@@ -199,12 +199,12 @@ namespace LocalAIApp
                 Padding = new Padding(18, 12, 18, 12),
                 BackColor = ThemeColors.Background
             };
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
             root.Controls.Add(header, 0, 0);
             root.Controls.Add(_tabs, 0, 1);
             root.Controls.Add(CreateField("Dossier d’enregistrement", _folderLabel), 0, 2);
@@ -1015,7 +1015,7 @@ namespace LocalAIApp
                 BackColor = ThemeColors.Background,
                 Margin = new Padding(0, 0, 0, 4)
             };
-            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
             panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             panel.Controls.Add(new Label
             {
