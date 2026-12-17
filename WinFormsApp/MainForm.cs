@@ -6665,8 +6665,8 @@ namespace LocalAIApp
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54F));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 94F));
 
             _inputBox = new ModernTextBox
@@ -7062,6 +7062,8 @@ namespace LocalAIApp
             _attachmentsLabel.Visible = !_voiceInputEnabled;
             _attachBtn.Visible = !_voiceInputEnabled;
             _sendBtn.Visible = !_voiceInputEnabled;
+            if (_inputLayout.RowStyles.Count > 0)
+                _inputLayout.RowStyles[0].Height = _voiceInputEnabled ? 106F : 54F;
             if (!_voiceInputEnabled)
                 _cancelEditBtn.Visible = _isEditingMessage;
         }
@@ -7294,8 +7296,6 @@ namespace LocalAIApp
                 ? "File d’attente"
                 : $"File d’attente ({_queuedMessageCount}) · envoi automatique après la réponse";
             _queuedMessagesPanel.Visible = _queuedMessageCount > 0;
-            if (_inputLayout.RowStyles.Count > 1)
-                _inputLayout.RowStyles[1].Height = _queuedMessageCount > 0 ? 68F : 0F;
 
             _queuedMessagesList.SuspendLayout();
             _queuedMessagesList.Controls.Clear();
