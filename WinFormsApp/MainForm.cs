@@ -21,6 +21,12 @@ namespace LocalAIApp
 {
     public partial class MainForm : Form, IMessageFilter
     {
+        private sealed class QueuedChatMessage
+        {
+            public string Content { get; init; } = "";
+            public List<ChatAttachment> Attachments { get; init; } = new();
+        }
+
         private Process _pythonProcess;
         private StreamWriter _pythonInput;
         private readonly string _conversationsDir;
@@ -48,6 +54,11 @@ namespace LocalAIApp
         private System.Threading.CancellationTokenSource? _modelsScanCancellation;
         private bool _isGenerating = false;
         private bool _isStreamingResponse = false;
+        private bool _chatRequestActive;
+        private readonly List<QueuedChatMessage> _queuedMessages = new();
+        private bool _queuedMessageDispatchPending;
+        private string _queuedDispatchDraftText = "";
+        private List<ChatAttachment> _queuedDispatchDraftAttachments = new();
         private bool _isCancellingGeneration = false;
         private bool _generationTimedOut = false;
         private bool _supportsLlamaCppSpeech;
@@ -238,7 +249,7 @@ namespace LocalAIApp
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
             chatLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            chatLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 180F));
+            chatLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 260F));
 
             var comparisonToolbar = new FlowLayoutPanel
             {
@@ -279,6 +290,8 @@ namespace LocalAIApp
             _inputPanel = new InputPanel { Dock = DockStyle.Fill, Margin = new Padding(0) };
             _inputPanel.SendClicked += OnSendMessage;
             _inputPanel.CancelClicked += OnCancelGeneration;
+            _inputPanel.QueuedMessageRemoveRequested += OnQueuedMessageRemoveRequested;
+            _inputPanel.SendQueuedNextRequested += OnSendQueuedNextRequested;
             _inputPanel.MessageEditCancelled += OnMessageEditCancelled;
             _chatPanel.SpeakMessageRequested += OnSpeakMessageRequested;
             _inputPanel.VoiceRecordClicked += OnVoiceRecordClicked;
@@ -1941,7 +1954,11 @@ namespace LocalAIApp
                                 _isGenerating = false;
                                 _isStreamingResponse = false;
                                 _isCancellingGeneration = false;
+                                _chatRequestActive = false;
+                                _inputPanel.SetQueueMode(false);
                                 _inputPanel.SetGenerating(false);
+                                AbortQueuedMessageDispatch();
+                                RefreshQueuedMessages();
                                 _chatPanel.AddSystemMessage($"[ERREUR] Backend Python arrete inopinement (code {exitCode})", MessageType.Error);
                             }
                             _isPythonReady = false;
@@ -2083,7 +2100,10 @@ namespace LocalAIApp
                             _isStreamingResponse = false;
                             _isCancellingGeneration = false;
                             _generationTimedOut = false;
+                            _chatRequestActive = false;
+                            _inputPanel.SetQueueMode(false);
                             _inputPanel.SetGenerating(false);
+                            RefreshQueuedMessages();
                             var responseContent = msg.Content ?? "";
                             var responseMedia = ImportGeneratedMedia(msg.Media);
                             _currentConversation.Add(new Message
@@ -2101,6 +2121,7 @@ namespace LocalAIApp
                                 !string.IsNullOrWhiteSpace(responseContent))
                                 OnSpeakMessageRequested(_currentConversation.Count - 1);
                             ApplyPendingUpdateWhenIdle();
+                            TrySendNextQueuedMessage();
                             break;
                         case "generation_start":
                             MarkGenerationProgress();
@@ -2392,7 +2413,10 @@ namespace LocalAIApp
                             _isStreamingResponse = false;
                             _isCancellingGeneration = false;
                             _generationTimedOut = false;
+                            _chatRequestActive = false;
+                            _inputPanel.SetQueueMode(false);
                             _inputPanel.SetGenerating(false);
+                            RefreshQueuedMessages();
                             UpdateComparisonControls();
                             Log("stream_end received; send controls restored");
                             try {
@@ -2462,6 +2486,8 @@ namespace LocalAIApp
                                 _statusBar.SetStatus("Erreur stream_end", StatusType.Error);
                             }
                             ApplyPendingUpdateWhenIdle();
+                            if (string.IsNullOrWhiteSpace(streamError) && !generationTimedOut)
+                                TrySendNextQueuedMessage();
                             break;
                         case "conversation_title_start":
                             MarkGenerationProgress();
@@ -2598,7 +2624,11 @@ namespace LocalAIApp
                                 _isGenerating = false;
                                 _isCancellingGeneration = false;
                                 _generationTimedOut = false;
+                                _chatRequestActive = false;
+                                _inputPanel.SetQueueMode(false);
                                 _inputPanel.SetGenerating(false);
+                                AbortQueuedMessageDispatch();
+                                RefreshQueuedMessages();
                             }
                             _statusBar.SetStatus("Erreur: " + backendError, StatusType.Error);
                             ApplyPendingUpdateWhenIdle();
@@ -3064,6 +3094,110 @@ namespace LocalAIApp
             _inputPanel.EndMessageEdit(restoreDraft);
         }
 
+        private void QueueCurrentMessage()
+        {
+            if (!_chatRequestActive || !_isGenerating || _isCancellingGeneration)
+                return;
+
+            var text = _inputPanel.GetInputText();
+            var attachments = _inputPanel.GetAttachments();
+            var hasGoalMode = InputPanel.HasGoalModePrefix(text);
+            if (hasGoalMode && _appSettings.UltraLiteMode)
+            {
+                _statusBar.SetStatus("Désactive le mode ultra léger pour mettre une requête goal: en file.", StatusType.Warning);
+                return;
+            }
+            if (hasGoalMode && _compareModeCheckBox?.Checked == true)
+            {
+                _statusBar.SetStatus("Désactive la comparaison avant de mettre une requête goal: en file.", StatusType.Warning);
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(text) && attachments.Count == 0)
+                return;
+            if (string.IsNullOrWhiteSpace(text))
+                text = attachments.Count == 1 ? "Analyse le fichier joint." : "Analyse les fichiers joints.";
+
+            _queuedMessages.Add(new QueuedChatMessage
+            {
+                Content = text,
+                Attachments = attachments.ToList()
+            });
+            _inputPanel.ClearInput();
+            RefreshQueuedMessages();
+            _statusBar.SetStatus(
+                $"Message ajouté à la file · {_queuedMessages.Count} en attente",
+                StatusType.Info);
+        }
+
+        private void RefreshQueuedMessages()
+        {
+            var labels = _queuedMessages.Select(item =>
+            {
+                var text = Regex.Replace((item.Content ?? "").Trim(), @"\s+", " ");
+                if (text.Length == 0)
+                    text = "Fichiers joints";
+                if (item.Attachments.Count > 0)
+                    text += $" · {item.Attachments.Count} fichier(s)";
+                return text;
+            }).ToList();
+            _inputPanel?.SetQueuedMessages(labels, _queuedMessageDispatchPending);
+        }
+
+        private void OnQueuedMessageRemoveRequested(int index)
+        {
+            if (index < 0 || index >= _queuedMessages.Count ||
+                (_queuedMessageDispatchPending && index == 0))
+                return;
+
+            _queuedMessages.RemoveAt(index);
+            RefreshQueuedMessages();
+            _statusBar.SetStatus("Message retiré de la file d’attente.", StatusType.Info);
+        }
+
+        private void OnSendQueuedNextRequested(object? sender, EventArgs e)
+        {
+            TrySendNextQueuedMessage();
+        }
+
+        private void AbortQueuedMessageDispatch()
+        {
+            if (!_queuedMessageDispatchPending)
+                return;
+
+            _queuedMessageDispatchPending = false;
+            var draftText = _queuedDispatchDraftText;
+            var draftAttachments = _queuedDispatchDraftAttachments.ToList();
+            _queuedDispatchDraftText = "";
+            _queuedDispatchDraftAttachments.Clear();
+            _inputPanel.SetDraftMessage(draftText, draftAttachments);
+            RefreshQueuedMessages();
+        }
+
+        private void TrySendNextQueuedMessage()
+        {
+            if (InvokeRequired)
+            {
+                if (!IsDisposed && IsHandleCreated)
+                    BeginInvoke(new Action(TrySendNextQueuedMessage));
+                return;
+            }
+
+            if (_queuedMessages.Count == 0 || _queuedMessageDispatchPending ||
+                _isGenerating || _imageGenerationActive || _isTranscribingVoice ||
+                _isVoiceRecording || _pendingSpeechMessages.Count > 0 || _editingMessageIndex.HasValue ||
+                !_isPythonReady || string.IsNullOrWhiteSpace(_selectedModelPath) ||
+                !string.IsNullOrWhiteSpace(_pendingUpdatePackagePath) || _isClosing)
+                return;
+
+            var next = _queuedMessages[0];
+            _queuedMessageDispatchPending = true;
+            _queuedDispatchDraftText = _inputPanel.GetInputText();
+            _queuedDispatchDraftAttachments = _inputPanel.GetAttachments();
+            _inputPanel.SetDraftMessage(next.Content, next.Attachments);
+            RefreshQueuedMessages();
+            OnSendMessage(this, EventArgs.Empty);
+        }
+
         private void OnSendMessage(object sender, EventArgs e)
         {
             if (_pendingSpeechMessages.Count > 0)
@@ -3078,7 +3212,10 @@ namespace LocalAIApp
             }
             if (_isGenerating)
             {
-                CancelGeneration(false);
+                if (_chatRequestActive)
+                    QueueCurrentMessage();
+                else
+                    CancelGeneration(false);
                 return;
             }
             if (!_isPythonReady) return;
@@ -3093,6 +3230,7 @@ namespace LocalAIApp
             if (requestedGoalMode && _appSettings.UltraLiteMode)
             {
                 _statusBar.SetStatus("Désactive le mode ultra léger pour utiliser goal:.", StatusType.Warning);
+                AbortQueuedMessageDispatch();
                 return;
             }
             var goalMode = InputPanel.TryStripGoalModePrefix(ref text);
@@ -3101,12 +3239,14 @@ namespace LocalAIApp
             if (compareEnabled && goalMode)
             {
                 _statusBar.SetStatus("Désactive goal: pour comparer deux réponses indépendantes.", StatusType.Warning);
+                AbortQueuedMessageDispatch();
                 return;
             }
             if (compareEnabled && (comparisonModel == null ||
                 string.Equals(comparisonModel.Path, _selectedModelPath, StringComparison.OrdinalIgnoreCase)))
             {
                 _statusBar.SetStatus("Choisis un deuxième modèle distinct dans le sélecteur de comparaison.", StatusType.Warning);
+                AbortQueuedMessageDispatch();
                 return;
             }
             var attachments = _inputPanel.GetAttachments();
@@ -3114,6 +3254,7 @@ namespace LocalAIApp
             {
                 if (goalMode)
                     _statusBar.SetStatus("Ajoute une instruction après goal:.", StatusType.Warning);
+                AbortQueuedMessageDispatch();
                 return;
             }
             if (string.IsNullOrWhiteSpace(text))
@@ -3177,8 +3318,22 @@ namespace LocalAIApp
                     Timestamp = DateTime.Now
                 });
             }
+            var dispatchingQueuedMessage = _queuedMessageDispatchPending;
+            var queuedDraftText = _queuedDispatchDraftText;
+            var queuedDraftAttachments = _queuedDispatchDraftAttachments.ToList();
+            if (dispatchingQueuedMessage)
+            {
+                if (_queuedMessages.Count > 0)
+                    _queuedMessages.RemoveAt(0);
+                _queuedMessageDispatchPending = false;
+                _queuedDispatchDraftText = "";
+                _queuedDispatchDraftAttachments.Clear();
+            }
             _chatPanel.RenderMessages(_currentConversation);
             _inputPanel.ClearInput();
+            if (dispatchingQueuedMessage)
+                _inputPanel.SetDraftMessage(queuedDraftText, queuedDraftAttachments);
+            RefreshQueuedMessages();
 
             // Create the conversation file as soon as its first prompt is sent.
             // The selected model will replace this provisional name with its
@@ -3201,6 +3356,8 @@ namespace LocalAIApp
             _inputPanel.SetContextUsage(null, 0);
             _generationLastProgressTime = DateTime.Now;
             _inputPanel.SetGenerating(true);
+            _chatRequestActive = true;
+            _inputPanel.SetQueueMode(true);
             UpdateComparisonControls();
             _statusBar.SetStatus("Generation en cours...", StatusType.Info);
 
@@ -3373,12 +3530,16 @@ namespace LocalAIApp
                         _isGenerating = false;
                         _isStreamingResponse = false;
                         _isCancellingGeneration = false;
+                        _chatRequestActive = false;
+                        _inputPanel.SetQueueMode(false);
                         _comparisonGenerationStage = 0;
                         _comparisonSecondRequestJson = "";
                         UpdateComparisonControls();
                         if (shouldGenerateConversationTitle)
                             ForgetPendingConversationTitle(conversationId);
                         _inputPanel.SetGenerating(false);
+                        AbortQueuedMessageDispatch();
+                        RefreshQueuedMessages();
                         _statusBar.SetStatus("Erreur envoi: " + ex.Message, StatusType.Error);
                     }));
                 });
@@ -3389,9 +3550,13 @@ namespace LocalAIApp
                 _isGenerating = false;
                 _isStreamingResponse = false;
                 _isCancellingGeneration = false;
+                _chatRequestActive = false;
+                _inputPanel.SetQueueMode(false);
                 if (shouldGenerateConversationTitle)
                     ForgetPendingConversationTitle(conversationId);
                 _inputPanel.SetGenerating(false);
+                AbortQueuedMessageDispatch();
+                RefreshQueuedMessages();
                 UpdateComparisonControls();
                 _statusBar.SetStatus("Erreur: " + ex.Message, StatusType.Error);
             }
@@ -3510,7 +3675,11 @@ namespace LocalAIApp
                 _isGenerating = false;
                 _isStreamingResponse = false;
                 _isCancellingGeneration = false;
+                _chatRequestActive = false;
+                _inputPanel.SetQueueMode(false);
                 _inputPanel.SetGenerating(false);
+                AbortQueuedMessageDispatch();
+                RefreshQueuedMessages();
                 _inputPanel.SetReady(false);
                 _isPythonReady = false;
                 ClearPendingConversationTitleRequests();
@@ -3541,6 +3710,11 @@ namespace LocalAIApp
             if (_isGenerating)
             {
                 _chatPanel.AddSystemMessage("Annulez la generation avant de changer de conversation.", MessageType.Info);
+                return;
+            }
+            if (_queuedMessages.Count > 0)
+            {
+                _chatPanel.AddSystemMessage("Envoie ou retire les messages en attente avant de changer de conversation.", MessageType.Info);
                 return;
             }
             var file = Path.Combine(_conversationsDir, filename);
@@ -3582,6 +3756,11 @@ namespace LocalAIApp
             if (_isGenerating)
             {
                 _chatPanel.AddSystemMessage("Annulez la generation avant de commencer une nouvelle conversation.", MessageType.Info);
+                return;
+            }
+            if (_queuedMessages.Count > 0)
+            {
+                _chatPanel.AddSystemMessage("Envoie ou retire les messages en attente avant de créer une conversation.", MessageType.Info);
                 return;
             }
             if (_currentConversation.Count > 0)
@@ -4044,7 +4223,11 @@ namespace LocalAIApp
                 _generationTimedOut = false;
                 _resumeAfterContextCompaction = false;
                 _automaticContextCompactionAttempted = false;
+                _chatRequestActive = false;
+                _inputPanel.SetQueueMode(false);
                 _inputPanel.SetGenerating(false);
+                AbortQueuedMessageDispatch();
+                RefreshQueuedMessages();
                 _inputPanel.SetCancelling(false);
                 if (_contextCompactionRetryMessage is Message retryMessage && _currentConversation.Remove(retryMessage))
                 {
@@ -4078,6 +4261,7 @@ namespace LocalAIApp
             _isStreamingResponse = false;
             _isCancellingGeneration = false;
             _generationTimedOut = false;
+            _inputPanel.SetQueueMode(false);
             _inputPanel.SetGenerating(false);
             _inputPanel.SetCancelling(false);
             UpdateComparisonControls();
@@ -4126,6 +4310,12 @@ namespace LocalAIApp
                 }
                 _contextCompactionRetryMessage = null;
                 _automaticContextCompactionAttempted = false;
+                if (resumeAfterCompaction)
+                {
+                    _chatRequestActive = false;
+                    AbortQueuedMessageDispatch();
+                    RefreshQueuedMessages();
+                }
                 _chatPanel.AddSystemMessage(cancelled ? "Compaction du contexte annulée." : details,
                     cancelled ? MessageType.Info : MessageType.Error);
             }
@@ -6413,6 +6603,8 @@ namespace LocalAIApp
         public event EventHandler? CancelClicked;
         public event EventHandler? MessageEditCancelled;
         public event EventHandler? VoiceRecordClicked;
+        public event Action<int>? QueuedMessageRemoveRequested;
+        public event EventHandler? SendQueuedNextRequested;
 
         private ModernTextBox _inputBox;
         private Panel _voicePanel;
@@ -6422,6 +6614,12 @@ namespace LocalAIApp
         private ModernButton _sendBtn;
         private ModernButton _attachBtn;
         private ModernButton _cancelEditBtn;
+        private ModernButton _cancelGenerationBtn;
+        private ModernButton _sendQueuedNextBtn;
+        private Panel _queuedMessagesPanel;
+        private Label _queuedMessagesHeader;
+        private FlowLayoutPanel _queuedMessagesList;
+        private readonly ToolTip _queuedMessageToolTip = new();
         private Label _modelLabel;
         private Label _attachmentsLabel;
         private string _normalModelLabel = "Aucun modèle sélectionné";
@@ -6439,6 +6637,9 @@ namespace LocalAIApp
         private bool _modelSelected = false;
         private bool _isGenerating = false;
         private bool _isCancelling = false;
+        private bool _canQueueDuringGeneration;
+        private bool _queuedDispatchPending;
+        private int _queuedMessageCount;
         private bool _isEditingMessage;
         private bool _voiceMode;
         private bool _voiceChatEnabled = true;
@@ -6459,12 +6660,13 @@ namespace LocalAIApp
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 2,
+                RowCount = 3,
                 BackColor = Color.Transparent,
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 94F));
 
             _inputBox = new ModernTextBox
@@ -6485,7 +6687,8 @@ namespace LocalAIApp
                 if (e.KeyCode == Keys.Enter && !e.Shift && !e.Control)
                 {
                     e.SuppressKeyPress = true;
-                    if (_ready && _modelSelected && !_isGenerating) SendClicked?.Invoke(this, EventArgs.Empty);
+                    if (_ready && _modelSelected && !_isCancelling && (!_isGenerating || _canQueueDuringGeneration))
+                        SendClicked?.Invoke(this, EventArgs.Empty);
                 }
             };
             layout.Controls.Add(_inputBox, 0, 0);
@@ -6541,10 +6744,57 @@ namespace LocalAIApp
             layout.Controls.Add(_voicePanel, 0, 0);
             _inputLayout = layout;
 
+            _queuedMessagesPanel = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Visible = false,
+                BackColor = ThemeColors.Surface,
+                Padding = new Padding(2, 0, 2, 2)
+            };
+            var queueHeader = new Panel { Dock = DockStyle.Top, Height = 22, BackColor = ThemeColors.Surface };
+            _queuedMessagesHeader = new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "File d’attente",
+                ForeColor = ThemeColors.TextSecondary,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Italic),
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true
+            };
+            _sendQueuedNextBtn = new ModernButton
+            {
+                Text = "Envoyer suivant",
+                Dock = DockStyle.Right,
+                Width = 112,
+                Height = 20,
+                Margin = Padding.Empty,
+                Visible = false,
+                BackColorNormal = ThemeColors.BorderLight,
+                BackColorHover = ThemeColors.Border,
+                BackColorPressed = ThemeColors.Border,
+                Font = new Font("Segoe UI", 8f, FontStyle.Bold)
+            };
+            _sendQueuedNextBtn.Click += (_, _) => SendQueuedNextRequested?.Invoke(this, EventArgs.Empty);
+            queueHeader.Controls.Add(_queuedMessagesHeader);
+            queueHeader.Controls.Add(_sendQueuedNextBtn);
+            _queuedMessagesList = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                AutoScroll = true,
+                BackColor = ThemeColors.Surface,
+                Padding = Padding.Empty,
+                Margin = Padding.Empty
+            };
+            _queuedMessagesPanel.Controls.Add(_queuedMessagesList);
+            _queuedMessagesPanel.Controls.Add(queueHeader);
+            layout.Controls.Add(_queuedMessagesPanel, 0, 1);
+
             var footer = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                ColumnCount = 3,
+                ColumnCount = 4,
                 RowCount = 3,
                 BackColor = Color.Transparent,
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None,
@@ -6552,7 +6802,8 @@ namespace LocalAIApp
             };
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 108F));
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120F));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100F));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100F));
             footer.RowStyles.Add(new RowStyle(SizeType.Absolute, 21F));
             footer.RowStyles.Add(new RowStyle(SizeType.Absolute, 21F));
             footer.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
@@ -6576,7 +6827,7 @@ namespace LocalAIApp
             };
             _attachmentsLabel.MouseLeave += (s, e) => UpdateAttachmentLabel();
             footer.Controls.Add(_attachmentsLabel, 0, 0);
-            footer.SetColumnSpan(_attachmentsLabel, 3);
+            footer.SetColumnSpan(_attachmentsLabel, 4);
 
             _modelLabel = new Label
             {
@@ -6589,7 +6840,7 @@ namespace LocalAIApp
                 AutoEllipsis = true
             };
             footer.Controls.Add(_modelLabel, 0, 1);
-            footer.SetColumnSpan(_modelLabel, 3);
+            footer.SetColumnSpan(_modelLabel, 4);
 
             _attachBtn = new ModernButton
             {
@@ -6620,7 +6871,21 @@ namespace LocalAIApp
                 Height = 46
             };
             footer.Controls.Add(_sendBtn, 1, 2);
-            footer.SetColumnSpan(_sendBtn, 2);
+            footer.SetColumnSpan(_sendBtn, 3);
+            _cancelGenerationBtn = new ModernButton
+            {
+                Text = "Annuler",
+                Dock = DockStyle.Fill,
+                BackColorNormal = ThemeColors.BorderLight,
+                BackColorHover = ThemeColors.Border,
+                BackColorPressed = ThemeColors.Border,
+                Enabled = true,
+                Visible = false,
+                Margin = new Padding(6, 2, 0, 0),
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                Height = 46
+            };
+            footer.Controls.Add(_cancelGenerationBtn, 2, 2);
             _cancelEditBtn = new ModernButton
             {
                 Text = "Annuler",
@@ -6634,15 +6899,16 @@ namespace LocalAIApp
                 Font = new Font("Segoe UI", 9f, FontStyle.Bold),
                 Height = 46
             };
-            footer.Controls.Add(_cancelEditBtn, 2, 2);
-            layout.Controls.Add(footer, 0, 1);
+            footer.Controls.Add(_cancelEditBtn, 3, 2);
+            layout.Controls.Add(footer, 0, 2);
             _sendBtn.Click += (s, e) =>
             {
-                if (_isGenerating)
+                if (_isGenerating && !_canQueueDuringGeneration)
                     CancelClicked?.Invoke(this, EventArgs.Empty);
                 else
                     SendClicked?.Invoke(this, EventArgs.Empty);
             };
+            _cancelGenerationBtn.Click += (s, e) => CancelClicked?.Invoke(this, EventArgs.Empty);
             _cancelEditBtn.Click += (s, e) => CancelMessageEdit();
             _inputBox.KeyDown += (s, e) =>
             {
@@ -7001,6 +7267,7 @@ namespace LocalAIApp
             _isGenerating = generating;
             if (!generating)
             {
+                _canQueueDuringGeneration = false;
                 _isCancelling = false;
                 _generationSpeed = null;
             }
@@ -7014,13 +7281,89 @@ namespace LocalAIApp
             UpdateInteractionState();
         }
 
+        public void SetQueueMode(bool enabled)
+        {
+            _canQueueDuringGeneration = enabled;
+            UpdateInteractionState();
+        }
+
+        public void SetQueuedMessages(IReadOnlyList<string> messages, bool dispatchPending)
+        {
+            _queuedMessageCount = messages?.Count ?? 0;
+            _queuedDispatchPending = dispatchPending;
+            _queuedMessagesHeader.Text = _queuedMessageCount == 0
+                ? "File d’attente"
+                : $"File d’attente ({_queuedMessageCount}) · envoi automatique après la réponse";
+            _queuedMessagesPanel.Visible = _queuedMessageCount > 0;
+            if (_inputLayout.RowStyles.Count > 1)
+                _inputLayout.RowStyles[1].Height = _queuedMessageCount > 0 ? 68F : 0F;
+
+            _queuedMessagesList.SuspendLayout();
+            _queuedMessagesList.Controls.Clear();
+            for (var index = 0; index < _queuedMessageCount; index++)
+            {
+                var labelText = $"{index + 1}. {messages[index]}";
+                var rowWidth = Math.Max(160, _queuedMessagesList.ClientSize.Width - 10);
+                var row = new Panel
+                {
+                    Width = rowWidth,
+                    Height = 25,
+                    Margin = new Padding(0, 0, 0, 2),
+                    BackColor = ThemeColors.CodeBackground,
+                    BorderStyle = BorderStyle.FixedSingle
+                };
+                var messageLabel = new Label
+                {
+                    Text = labelText,
+                    Left = 5,
+                    Top = 1,
+                    Width = Math.Max(90, rowWidth - 38),
+                    Height = 21,
+                    AutoEllipsis = true,
+                    TextAlign = ContentAlignment.MiddleLeft,
+                    ForeColor = ThemeColors.TextSecondary,
+                    Font = new Font("Segoe UI", 8.5f)
+                };
+                _queuedMessageToolTip.SetToolTip(messageLabel, messages[index]);
+                var removeButton = new ModernButton
+                {
+                    Text = "×",
+                    Left = rowWidth - 30,
+                    Top = 1,
+                    Width = 25,
+                    Height = 21,
+                    Margin = Padding.Empty,
+                    Enabled = !(dispatchPending && index == 0),
+                    BackColorNormal = ThemeColors.Surface,
+                    BackColorHover = ThemeColors.BorderLight,
+                    BackColorPressed = ThemeColors.BorderLight,
+                    Font = new Font("Segoe UI", 8f, FontStyle.Bold)
+                };
+                var queuedIndex = index;
+                removeButton.Click += (_, _) => QueuedMessageRemoveRequested?.Invoke(queuedIndex);
+                row.Controls.Add(messageLabel);
+                row.Controls.Add(removeButton);
+                _queuedMessagesList.Controls.Add(row);
+            }
+            _queuedMessagesList.ResumeLayout(true);
+            UpdateInteractionState();
+        }
+
         private void UpdateInteractionState()
         {
+            var queueingDuringGeneration = _isGenerating && _canQueueDuringGeneration;
             _sendBtn.Enabled = _ready && _modelSelected && !_isCancelling;
-            _attachBtn.Enabled = _ready && _modelSelected && !_isGenerating && !_isCancelling &&
+            _attachBtn.Enabled = _ready && _modelSelected && (!_isGenerating || _canQueueDuringGeneration) && !_isCancelling &&
                 (_supportsMultimodal != false || _canAnalyzeImagesWithOmni);
-            _inputBox.Enabled = _ready && !_isGenerating;
-            _sendBtn.Text = _isCancelling ? "Arrêt…" : _isGenerating ? "Annuler" : _isEditingMessage ? "Renvoyer" : "Envoyer";
+            _inputBox.Enabled = _ready && (!_isGenerating || _canQueueDuringGeneration) && !_isCancelling;
+            _sendBtn.Text = _isCancelling ? "Arrêt…" : queueingDuringGeneration ? "Ajouter à la file" : _isGenerating ? "Annuler" : _isEditingMessage ? "Renvoyer" : "Envoyer";
+            _cancelGenerationBtn.Visible = queueingDuringGeneration;
+            _cancelGenerationBtn.Enabled = !_isCancelling;
+            _cancelEditBtn.Visible = !_isGenerating && _isEditingMessage;
+            if (_sendBtn.Parent is TableLayoutPanel footer)
+                footer.SetColumnSpan(_sendBtn, queueingDuringGeneration ? 1 : _isEditingMessage && !_isGenerating ? 2 : 3);
+            _sendQueuedNextBtn.Visible = _queuedMessageCount > 0 && !_isGenerating && !_queuedDispatchPending;
+            _sendQueuedNextBtn.Enabled = _ready && _modelSelected && !_isCancelling && !_isEditingMessage;
             _voiceRecordBtn.Enabled = _ready && _modelSelected && !_voiceProcessing &&
                 (!_isGenerating || _voiceRecording) && !_isCancelling;
             _voiceRecordBtn.Text = _isCancelling ? "Arrêt…"
@@ -7037,6 +7380,9 @@ namespace LocalAIApp
             _inputBox.ForeColor = ThemeColors.TextPrimary;
             _attachmentsLabel.BackColor = ThemeColors.Surface;
             _modelLabel.BackColor = ThemeColors.Surface;
+            _queuedMessagesPanel.BackColor = ThemeColors.Surface;
+            _queuedMessagesHeader.BackColor = ThemeColors.Surface;
+            _queuedMessagesList.BackColor = ThemeColors.Surface;
         }
     }
 
