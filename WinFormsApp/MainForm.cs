@@ -4326,16 +4326,16 @@ namespace LocalAIApp
 
                 var packageKind = GitHubUpdater.GetPackageKind();
                 var asset = release.GetAsset(packageKind);
-                _statusBar.SetStatus($"Téléchargement de la mise à jour {release.Version}...", StatusType.Info);
+                _statusBar.SetPriorityStatus($"Téléchargement de la mise à jour {release.Version}...", StatusType.Info);
                 var progress = new Progress<double>(percent =>
                 {
                     if (!IsDisposed && _statusBar != null)
-                        _statusBar.SetStatus($"Téléchargement de la mise à jour : {percent:0}%", StatusType.Info);
+                        _statusBar.SetPriorityStatus($"Téléchargement de la mise à jour : {percent:0}%", StatusType.Info);
                 });
                 var packagePath = await GitHubUpdater.DownloadAssetAsync(asset, progress);
                 _pendingUpdatePackagePath = packagePath;
                 var waitingForGeneration = _isGenerating || _isStreamingResponse || _imageGenerationActive;
-                _statusBar.SetStatus(waitingForGeneration
+                _statusBar.SetPriorityStatus(waitingForGeneration
                         ? $"Mise à jour {release.Version} téléchargée. Installation après la fin de la génération en cours..."
                         : $"Mise à jour {release.Version} téléchargée. Préparation de l'installation...",
                     StatusType.Success);
@@ -4343,6 +4343,7 @@ namespace LocalAIApp
             }
             catch (Exception ex)
             {
+                _statusBar.ClearPriorityStatus();
                 _statusBar.SetStatus("Vérification des mises à jour impossible", StatusType.Warning);
                 if (userInitiated)
                 {
@@ -7871,6 +7872,7 @@ namespace LocalAIApp
         private ToolStripStatusLabel _statusLabel;
         private ToolStripStatusLabel _modelLabel;
         private ToolStripProgressBar _progressBar;
+        private bool _priorityStatusActive;
 
         public StatusBar()
         {
@@ -7909,6 +7911,24 @@ namespace LocalAIApp
         }
 
         public void SetStatus(string text, StatusType type)
+        {
+            if (_priorityStatusActive)
+                return;
+            SetStatusCore(text, type);
+        }
+
+        public void SetPriorityStatus(string text, StatusType type)
+        {
+            _priorityStatusActive = true;
+            SetStatusCore(text, type);
+        }
+
+        public void ClearPriorityStatus()
+        {
+            _priorityStatusActive = false;
+        }
+
+        private void SetStatusCore(string text, StatusType type)
         {
             _statusLabel.Text = text;
             _statusLabel.ForeColor = type switch
