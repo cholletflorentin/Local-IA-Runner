@@ -6674,7 +6674,7 @@ namespace LocalAIApp
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 94F));
 
@@ -7078,7 +7078,7 @@ namespace LocalAIApp
             _attachBtn.Visible = !_voiceInputEnabled;
             _sendBtn.Visible = !_voiceInputEnabled;
             if (_inputLayout.RowStyles.Count > 0)
-                _inputLayout.RowStyles[0].Height = _voiceInputEnabled ? 106F : 40F;
+                _inputLayout.RowStyles[0].Height = _voiceInputEnabled ? 106F : 56F;
             if (!_voiceInputEnabled)
                 _cancelEditBtn.Visible = _isEditingMessage;
             PreferredLayoutHeightChanged?.Invoke(this, EventArgs.Empty);
