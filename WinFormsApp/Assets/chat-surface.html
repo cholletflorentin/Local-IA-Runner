@@ -127,6 +127,25 @@
           const line = lines[lineIndex];
           const codeMatch = /^\u0000CODE(\d+)\u0000$/.exec(line);
           if (codeMatch) { flushParagraph(); closeList(); const block = codeBlocks[Number(codeMatch[1])] || {language:'', code:''}; out.push(codeCard(block.language, block.code)); continue; }
+          const embeddedCodeToken = /\u0000CODE(\d+)\u0000/g;
+          if (embeddedCodeToken.test(line)) {
+            flushParagraph();
+            closeList();
+            embeddedCodeToken.lastIndex = 0;
+            let cursor = 0, embeddedMatch;
+            while ((embeddedMatch = embeddedCodeToken.exec(line)) !== null) {
+              const textBeforeCode = line.slice(cursor, embeddedMatch.index);
+              if (textBeforeCode.trim())
+                out.push('<p>' + inline(textBeforeCode) + '</p>');
+              const embeddedBlock = codeBlocks[Number(embeddedMatch[1])] || {language:'', code:''};
+              out.push(codeCard(embeddedBlock.language, embeddedBlock.code));
+              cursor = embeddedCodeToken.lastIndex;
+            }
+            const textAfterCode = line.slice(cursor);
+            if (textAfterCode.trim())
+              out.push('<p>' + inline(textAfterCode) + '</p>');
+            continue;
+          }
           const headerCells = tableRow(line), separatorCells = tableRow(lines[lineIndex + 1]);
           if (headerCells && isTableSeparator(separatorCells)) {
             flushParagraph(); closeList();
@@ -175,15 +194,8 @@
         flushParagraph(); closeList();
         return out.join('');
       }
-      function thinkingMarkdown(source) {
-        return markdown(String(source ?? '')
-          .replace(/```[^\r\n`]*\r?\n[\s\S]*?(?:```|$)/g, '')
-          .replace(/`[^`\r\n]+`/g, '')
-          .replace(/<\|CODE\d+\|>/gi, '')
-          .replace(/\u0000?CODE\d+\u0000?/gi, ''));
-      }
       function entryBody(entry, index, preserveOpen) {
-        const thinking = entry.thinking ? '<details class="thinking" data-thinking="' + index + '"' + (entry.streaming ? ' open' : '') + '><summary>Réflexion' + (entry.streaming ? ' · en cours' : ' · cliquer pour afficher') + '</summary><div class="thinking-text">' + thinkingMarkdown(entry.thinking) + '</div></details>' : '';
+        const thinking = entry.thinking ? '<details class="thinking" data-thinking="' + index + '"' + (entry.streaming ? ' open' : '') + '><summary>Réflexion' + (entry.streaming ? ' · en cours' : ' · cliquer pour afficher') + '</summary><div class="thinking-text">' + markdown(entry.thinking) + '</div></details>' : '';
         const attachments = (Array.isArray(entry.attachments) ? entry.attachments : []).map(item => {
           const url = String(item?.url || '');
           if (!/^https:\/\/localia\.media\//i.test(url)) return '';
