@@ -6671,6 +6671,7 @@ namespace LocalAIApp
 
             _inputBox = new ModernTextBox
             {
+                AutoSize = false,
                 Dock = DockStyle.Fill,
                 Multiline = true,
                 Font = new Font("Segoe UI", 10f),
