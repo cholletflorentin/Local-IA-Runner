@@ -7306,7 +7306,9 @@ namespace LocalAIApp
                 ? "File d’attente"
                 : $"File d’attente ({_queuedMessageCount}) · envoi automatique après la réponse";
             _queuedMessagesPanel.Visible = _queuedMessageCount > 0;
-            _inputLayout.RowStyles[0].Height = _queuedMessageCount > 0 ? 68F : 0F;
+            _inputLayout.RowStyles[0].Height = _queuedMessageCount > 0
+                ? 24F + _queuedMessageCount * 27F
+                : 0F;
 
             _queuedMessagesList.SuspendLayout();
             _queuedMessagesList.Controls.Clear();
