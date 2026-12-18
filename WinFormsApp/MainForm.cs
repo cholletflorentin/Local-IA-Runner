@@ -236,6 +236,7 @@ namespace LocalAIApp
             _sidebarPanel.ChangeConversationModelRequested += OnChangeConversationModel;
             _sidebarPanel.SetConversationContextRequested += OnSetConversationContext;
             _sidebarPanel.CompactConversationRequested += OnCompactConversationRequested;
+            _sidebarPanel.ExportConversationRequested += OnExportConversationRequested;
             
             // Chat Area - Fill
             var chatContainer = new Panel { Dock = DockStyle.Fill, BackColor = ThemeColors.Background };
@@ -319,6 +320,7 @@ namespace LocalAIApp
             _menuStrip = new ModernMenuStrip();
             _menuStrip.NewConversationClicked += OnNewConversation;
             _menuStrip.OpenFolderClicked += OnOpenConversationsFolder;
+            _menuStrip.ImportConversationClicked += OnImportConversation;
             _menuStrip.SetModelsFolderClicked += OnSetModelsFolder;
             _menuStrip.RefreshModelsClicked += OnRefreshModels;
             _menuStrip.SearchKnownModelsClicked += (s, e) => ScanModelsFolder(forceQuickScan: true);
@@ -4366,6 +4368,92 @@ namespace LocalAIApp
             catch { }
         }
 
+        private void OnImportConversation(object sender, EventArgs e)
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Title = "Importer une conversation",
+                Filter = "Conversations Local IA Runner (*.json)|*.json|Tous les fichiers (*.*)|*.*",
+                CheckFileExists = true,
+                Multiselect = false
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+                return;
+
+            try
+            {
+                var json = File.ReadAllText(dialog.FileName);
+                var data = JsonConvert.DeserializeObject<ConversationData>(json);
+                if (data?.Messages == null || data.Messages.Count == 0 ||
+                    data.Messages.Any(message => message == null || string.IsNullOrWhiteSpace(message.Role)))
+                {
+                    MessageBox.Show(this, "Ce fichier ne contient pas de conversation valide.", "Importation impossible",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                var destination = CreateNewConversationPath();
+                File.Copy(dialog.FileName, destination, overwrite: false);
+                LoadConversationList();
+                OnConversationSelected(this, Path.GetFileName(destination));
+                _statusBar.SetStatus("Conversation importée : " + (data.Title ?? Path.GetFileNameWithoutExtension(destination)), StatusType.Info);
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, "Impossible d’importer cette conversation.\n\n" + error.Message,
+                    "Importation impossible", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void OnExportConversationRequested(string filename)
+        {
+            var sourceName = Path.GetFileName(filename ?? "");
+            var sourcePath = Path.Combine(_conversationsDir, sourceName);
+            if (string.IsNullOrWhiteSpace(sourceName) || !File.Exists(sourcePath))
+            {
+                MessageBox.Show(this, "Le fichier de cette conversation est introuvable.", "Exportation impossible",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (string.Equals(Path.GetFullPath(sourcePath), Path.GetFullPath(_currentConversationFile),
+                StringComparison.OrdinalIgnoreCase))
+                SaveConversation();
+
+            var suggestedName = Path.GetFileNameWithoutExtension(sourceName);
+            foreach (var invalidChar in Path.GetInvalidFileNameChars())
+                suggestedName = suggestedName.Replace(invalidChar, '_');
+
+            using var dialog = new SaveFileDialog
+            {
+                Title = "Exporter la conversation",
+                Filter = "Conversation Local IA Runner (*.json)|*.json",
+                DefaultExt = "json",
+                AddExtension = true,
+                OverwritePrompt = true,
+                FileName = suggestedName + ".json"
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+                return;
+
+            try
+            {
+                if (string.Equals(Path.GetFullPath(sourcePath), Path.GetFullPath(dialog.FileName),
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    _statusBar.SetStatus("Choisis un emplacement différent du dossier de conversations.", StatusType.Warning);
+                    return;
+                }
+                File.Copy(sourcePath, dialog.FileName, overwrite: true);
+                _statusBar.SetStatus("Conversation exportée : " + dialog.FileName, StatusType.Info);
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, "Impossible d’exporter cette conversation.\n\n" + error.Message,
+                    "Exportation impossible", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
         private void OnRestartBackend(object sender, EventArgs e)
         {
             if (_pythonProcess != null && !_pythonProcess.HasExited)
@@ -7435,6 +7523,7 @@ namespace LocalAIApp
         public event Action<string, string>? ChangeConversationModelRequested;
         public event Action<string, bool, int?>? SetConversationContextRequested;
         public event Action<string>? CompactConversationRequested;
+        public event Action<string>? ExportConversationRequested;
 
         private TextBox _folderTextBox;
         private ModernButton _browseBtn;
@@ -8088,6 +8177,10 @@ namespace LocalAIApp
                 CompactConversationRequested?.Invoke(selectedFile));
             compactItem.ForeColor = ThemeColors.TextPrimary;
             
+            var exportItem = new ToolStripMenuItem("Exporter la conversation…", null, (_, _) =>
+                ExportConversationRequested?.Invoke(selectedFile));
+            exportItem.ForeColor = ThemeColors.TextPrimary;
+
             var deleteItem = new ToolStripMenuItem("Supprimer", null, (s, e) => 
             {
                 if (_conversationsListBox.SelectedItem is string f) DeleteConversationRequested?.Invoke(this, f);
@@ -8101,6 +8194,7 @@ namespace LocalAIApp
             menu.Items.Add(modelMenu);
             menu.Items.Add(contextMenu);
             menu.Items.Add(compactItem);
+            menu.Items.Add(exportItem);
             menu.Items.Add(new ToolStripSeparator { ForeColor = ThemeColors.Border });
             menu.Items.Add(deleteItem);
             
@@ -8156,6 +8250,7 @@ namespace LocalAIApp
         public event EventHandler? SubagentActivityClicked;
         public event EventHandler? CompareModelsClicked;
         public event EventHandler CheckForUpdatesClicked;
+        public event EventHandler? ImportConversationClicked;
 
         public ModernMenuStrip()
         {
@@ -8168,6 +8263,7 @@ namespace LocalAIApp
             var fileMenu = new ToolStripMenuItem("Fichier") { ForeColor = ThemeColors.TextPrimary };
             fileMenu.DropDownItems.Add(CreateItem("Nouvelle conversation", "Ctrl+N", (s, e) => NewConversationClicked?.Invoke(this, e)));
             fileMenu.DropDownItems.Add(CreateItem("Ouvrir dossier conversations", null, (s, e) => OpenFolderClicked?.Invoke(this, e)));
+            fileMenu.DropDownItems.Add(CreateItem("Importer une conversation…", null, (s, e) => ImportConversationClicked?.Invoke(this, e)));
             fileMenu.DropDownItems.Add(CreateItem("Definir dossier modeles...", null, (s, e) => SetModelsFolderClicked?.Invoke(this, e)));
             fileMenu.DropDownItems.Add(CreateItem("Actualiser les modèles", null, (s, e) => RefreshModelsClicked?.Invoke(this, e)));
             fileMenu.DropDownItems.Add(CreateItem("Rechercher les modèles (rapide)", null, (s, e) => SearchKnownModelsClicked?.Invoke(this, e)));
