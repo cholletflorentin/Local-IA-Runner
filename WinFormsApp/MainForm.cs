@@ -249,7 +249,7 @@ namespace LocalAIApp
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
             chatLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            chatLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 152F));
+            chatLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 180F));
 
             var comparisonToolbar = new FlowLayoutPanel
             {
@@ -6674,8 +6674,8 @@ namespace LocalAIApp
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 68F));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 94F));
 
             _inputBox = new ModernTextBox
@@ -6691,17 +6691,17 @@ namespace LocalAIApp
             {
                 _goalModePrefix = HasGoalModePrefix(_inputBox.Text);
                 UpdateModelLabel();
+                UpdateInteractionState();
             };
             _inputBox.KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.Enter && !e.Shift && !e.Control)
                 {
                     e.SuppressKeyPress = true;
-                    if (_ready && _modelSelected && !_isCancelling && (!_isGenerating || _canQueueDuringGeneration))
-                        SendClicked?.Invoke(this, EventArgs.Empty);
+                    PerformPrimaryAction();
                 }
             };
-            layout.Controls.Add(_inputBox, 0, 0);
+            layout.Controls.Add(_inputBox, 0, 1);
 
             _voicePanel = new Panel
             {
@@ -6751,7 +6751,7 @@ namespace LocalAIApp
             voiceLayout.Controls.Add(_voiceStatusLabel, 0, 0);
             voiceLayout.Controls.Add(_voiceRecordBtn, 0, 1);
             _voicePanel.Controls.Add(voiceLayout);
-            layout.Controls.Add(_voicePanel, 0, 0);
+            layout.Controls.Add(_voicePanel, 0, 1);
             _inputLayout = layout;
 
             _queuedMessagesPanel = new Panel
@@ -6799,7 +6799,7 @@ namespace LocalAIApp
             };
             _queuedMessagesPanel.Controls.Add(_queuedMessagesList);
             _queuedMessagesPanel.Controls.Add(queueHeader);
-            layout.Controls.Add(_queuedMessagesPanel, 0, 1);
+            layout.Controls.Add(_queuedMessagesPanel, 0, 0);
 
             var footer = new TableLayoutPanel
             {
@@ -6911,13 +6911,7 @@ namespace LocalAIApp
             };
             footer.Controls.Add(_cancelEditBtn, 3, 2);
             layout.Controls.Add(footer, 0, 2);
-            _sendBtn.Click += (s, e) =>
-            {
-                if (_isGenerating && !_canQueueDuringGeneration)
-                    CancelClicked?.Invoke(this, EventArgs.Empty);
-                else
-                    SendClicked?.Invoke(this, EventArgs.Empty);
-            };
+            _sendBtn.Click += (s, e) => PerformPrimaryAction();
             _cancelGenerationBtn.Click += (s, e) => CancelClicked?.Invoke(this, EventArgs.Empty);
             _cancelEditBtn.Click += (s, e) => CancelMessageEdit();
             _inputBox.KeyDown += (s, e) =>
@@ -7077,8 +7071,8 @@ namespace LocalAIApp
             _attachmentsLabel.Visible = !_voiceInputEnabled;
             _attachBtn.Visible = !_voiceInputEnabled;
             _sendBtn.Visible = !_voiceInputEnabled;
-            if (_inputLayout.RowStyles.Count > 0)
-                _inputLayout.RowStyles[0].Height = _voiceInputEnabled ? 106F : 56F;
+            if (_inputLayout.RowStyles.Count > 2)
+                _inputLayout.RowStyles[2].Height = _voiceInputEnabled ? 62F : 94F;
             if (!_voiceInputEnabled)
                 _cancelEditBtn.Visible = _isEditingMessage;
             PreferredLayoutHeightChanged?.Invoke(this, EventArgs.Empty);
@@ -7312,7 +7306,7 @@ namespace LocalAIApp
                 ? "File d’attente"
                 : $"File d’attente ({_queuedMessageCount}) · envoi automatique après la réponse";
             _queuedMessagesPanel.Visible = _queuedMessageCount > 0;
-            _inputLayout.RowStyles[1].Height = _queuedMessageCount > 0 ? 68F : 0F;
+            _inputLayout.RowStyles[0].Height = _queuedMessageCount > 0 ? 68F : 0F;
 
             _queuedMessagesList.SuspendLayout();
             _queuedMessagesList.Controls.Clear();
@@ -7366,6 +7360,21 @@ namespace LocalAIApp
             PreferredLayoutHeightChanged?.Invoke(this, EventArgs.Empty);
         }
 
+        private void PerformPrimaryAction()
+        {
+            if (!_ready || !_modelSelected || _isCancelling)
+                return;
+
+            if (_isGenerating &&
+                (!_canQueueDuringGeneration || string.IsNullOrWhiteSpace(_inputBox.Text)))
+            {
+                CancelClicked?.Invoke(this, EventArgs.Empty);
+                return;
+            }
+
+            SendClicked?.Invoke(this, EventArgs.Empty);
+        }
+
         private void UpdateInteractionState()
         {
             var queueingDuringGeneration = _isGenerating && _canQueueDuringGeneration;
@@ -7373,12 +7382,19 @@ namespace LocalAIApp
             _attachBtn.Enabled = _ready && _modelSelected && (!_isGenerating || _canQueueDuringGeneration) && !_isCancelling &&
                 (_supportsMultimodal != false || _canAnalyzeImagesWithOmni);
             _inputBox.Enabled = _ready && (!_isGenerating || _canQueueDuringGeneration) && !_isCancelling;
-            _sendBtn.Text = _isCancelling ? "Arrêt…" : queueingDuringGeneration ? "Ajouter à la file" : _isGenerating ? "Annuler" : _isEditingMessage ? "Renvoyer" : "Envoyer";
-            _cancelGenerationBtn.Visible = queueingDuringGeneration;
-            _cancelGenerationBtn.Enabled = !_isCancelling;
+            if (_isCancelling)
+                _sendBtn.Text = "Arrêt…";
+            else if (queueingDuringGeneration)
+                _sendBtn.Text = string.IsNullOrWhiteSpace(_inputBox.Text)
+                    ? "Annuler"
+                    : "Mettre à la file d’attente";
+            else
+                _sendBtn.Text = _isGenerating ? "Annuler" : _isEditingMessage ? "Renvoyer" : "Envoyer";
+            _cancelGenerationBtn.Visible = false;
+            _cancelGenerationBtn.Enabled = false;
             _cancelEditBtn.Visible = !_isGenerating && _isEditingMessage;
             if (_sendBtn.Parent is TableLayoutPanel footer)
-                footer.SetColumnSpan(_sendBtn, queueingDuringGeneration ? 1 : _isEditingMessage && !_isGenerating ? 2 : 3);
+                footer.SetColumnSpan(_sendBtn, _isEditingMessage && !_isGenerating ? 2 : 3);
             _sendQueuedNextBtn.Visible = _queuedMessageCount > 0 && !_isGenerating && !_queuedDispatchPending;
             _sendQueuedNextBtn.Enabled = _ready && _modelSelected && !_isCancelling && !_isEditingMessage;
             _voiceRecordBtn.Enabled = _ready && _modelSelected && !_voiceProcessing &&
