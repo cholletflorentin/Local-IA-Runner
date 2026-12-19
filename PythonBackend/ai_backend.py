@@ -3555,7 +3555,7 @@ class LlamaCppBackend:
     def transcribe_voice(self, audio_path, model_path, restore_model_path="", ngl=99,
                          threads=None, context_size=4096, use_mmap=False, timeout=900,
                          transcription_engine="llama.cpp"):
-        """Transcribe a short WAV recording with a temporary llama-server model."""
+        """Transcribe with llama.cpp or whisper.cpp without swapping the chat model for Whisper."""
         if not self._tts_request_lock.acquire(blocking=False):
             self.send({"type": "voice_transcription_error", "content": "Une autre opération audio est déjà en cours."})
             return
@@ -3576,11 +3576,12 @@ class LlamaCppBackend:
             if not audio_file.is_file():
                 raise FileNotFoundError("L’enregistrement vocal temporaire est introuvable.")
             if not requested_model or not Path(requested_model).is_file():
-                raise FileNotFoundError("Le modèle GGUF de transcription choisi n’existe pas.")
+                raise FileNotFoundError("Le modèle de transcription choisi est introuvable.")
             if audio_file.stat().st_size > 64 * 1024 * 1024:
                 raise ValueError("L’enregistrement vocal dépasse la limite de 64 Mio.")
 
             transcription_engine = str(transcription_engine or "llama.cpp").strip().casefold()
+            whisper_engine_active = transcription_engine in ("whisper", "whisper.cpp")
             if transcription_engine in ("whisper", "whisper.cpp"):
                 transcription_engine = "whisper.cpp"
             elif transcription_engine in ("llama", "llama.cpp"):
@@ -3662,7 +3663,7 @@ class LlamaCppBackend:
                     transcript = str(result.get("text") or result.get("transcript") or "").strip()
                 elif isinstance(result, str):
                     transcript = result.strip()
-                if not transcript:
+            if not transcript:
                 raise RuntimeError("Le modèle de transcription n’a renvoyé aucun texte.")
         except urllib.error.HTTPError as error:
             details = error.read(4096).decode("utf-8", errors="replace").strip()
@@ -3677,7 +3678,7 @@ class LlamaCppBackend:
             except OSError:
                 pass
             try:
-                if (model_to_restore and Path(model_to_restore).is_file() and
+                if (not whisper_engine_active and model_to_restore and Path(model_to_restore).is_file() and
                         not self._same_model_path(model_to_restore, self.model_path)):
                     try:
                         restored = self.load_model(model_to_restore, ngl=ngl, threads=threads,
