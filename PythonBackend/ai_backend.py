@@ -3536,8 +3536,25 @@ class LlamaCppBackend:
             return not first and not second
         return os.path.normcase(os.path.abspath(str(first))) == os.path.normcase(os.path.abspath(str(second)))
 
+    def _find_whisper_cli(self):
+        app_root = Path(__file__).resolve().parent.parent
+        configured = os.environ.get("LOCAL_AI_WHISPER_CLI", "").strip()
+        if configured and Path(configured).is_file():
+            return str(Path(configured).resolve())
+        engine_root = app_root / "whisper.cpp" / "windows-cpu"
+        executable_name = "whisper-cli.exe" if os.name == "nt" else "whisper-cli"
+        if engine_root.is_dir():
+            try:
+                candidate = next(engine_root.rglob(executable_name), None)
+                if candidate and candidate.is_file():
+                    return str(candidate.resolve())
+            except OSError:
+                pass
+        return shutil.which(executable_name) or shutil.which("whisper-cli")
+
     def transcribe_voice(self, audio_path, model_path, restore_model_path="", ngl=99,
-                         threads=None, context_size=4096, use_mmap=False, timeout=900):
+                         threads=None, context_size=4096, use_mmap=False, timeout=900,
+                         transcription_engine="llama.cpp"):
         """Transcribe a short WAV recording with a temporary llama-server model."""
         if not self._tts_request_lock.acquire(blocking=False):
             self.send({"type": "voice_transcription_error", "content": "Une autre opération audio est déjà en cours."})
@@ -3563,50 +3580,95 @@ class LlamaCppBackend:
             if audio_file.stat().st_size > 64 * 1024 * 1024:
                 raise ValueError("L’enregistrement vocal dépasse la limite de 64 Mio.")
 
-            self.send({"type": "voice_transcription_start", "content": "Chargement du modèle de transcription…"})
-            if not self._same_model_path(requested_model, self.model_path):
-                if not self.load_model(requested_model, ngl=ngl, threads=threads,
-                                       context_size=context_size, use_mmap=use_mmap, notify_ui=False):
-                    raise RuntimeError("Impossible de charger le modèle choisi pour la transcription.")
+            transcription_engine = str(transcription_engine or "llama.cpp").strip().casefold()
+            if transcription_engine in ("whisper", "whisper.cpp"):
+                transcription_engine = "whisper.cpp"
+            elif transcription_engine in ("llama", "llama.cpp"):
+                transcription_engine = "llama.cpp"
+            else:
+                raise ValueError("Moteur de transcription vocale inconnu.")
 
-            with self._server_state_lock:
-                port = self._server_port if self._server_ready else None
-            if port is None:
-                raise RuntimeError("Le serveur llama.cpp de transcription n’est pas prêt.")
-
-            boundary = "----LocalIARunnerVoice" + uuid.uuid4().hex
-            audio_bytes = audio_file.read_bytes()
-            filename = audio_file.name.replace('"', "_").replace("\r", "_").replace("\n", "_")
-            body = b"".join((
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nlocal-model\r\n".encode("ascii"),
-                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: audio/wav\r\n\r\n".encode("ascii"),
-                audio_bytes,
-                f"\r\n--{boundary}--\r\n".encode("ascii")
-            ))
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{int(port)}/v1/audio/transcriptions",
-                data=body,
-                method="POST",
-                headers={
-                    "Content-Type": f"multipart/form-data; boundary={boundary}",
-                    "Accept": "application/json"
-                }
-            )
-            self.send({"type": "voice_transcription_start", "content": "Transcription de l’audio…"})
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024:
-                raise RuntimeError("La réponse de transcription dépasse 1 Mio.")
-            result = json.loads(raw.decode("utf-8", errors="replace"))
-            if isinstance(result, dict):
-                transcript = str(result.get("text") or result.get("transcript") or "").strip()
-            elif isinstance(result, str):
-                transcript = result.strip()
-            if not transcript:
+            if transcription_engine == "whisper.cpp":
+                if Path(requested_model).suffix.casefold() != ".bin":
+                    raise ValueError("Whisper.cpp attend un modèle au format GGML .bin.")
+                whisper_cli = self._find_whisper_cli()
+                if not whisper_cli:
+                    raise FileNotFoundError("whisper-cli est introuvable. Réinstalle l’application ou vérifie le dossier whisper.cpp.")
+                self.send({"type": "voice_transcription_start", "content": "Chargement de Whisper.cpp…"})
+                self.send({"type": "voice_transcription_start", "content": "Transcription avec Whisper.cpp…"})
+                whisper_threads = max(1, int(threads or os.cpu_count() or 1))
+                with tempfile.TemporaryDirectory(prefix="local-ia-whisper-") as temp_dir:
+                    output_base = Path(temp_dir) / "transcript"
+                    whisper_arguments = [
+                        whisper_cli, "--model", requested_model,
+                        "--file", str(audio_file),
+                        "--threads", str(whisper_threads),
+                        "--language", "auto",
+                        "--no-timestamps", "--no-prints",
+                        "--output-txt", "--output-file", str(output_base),
+                        "--no-gpu"
+                    ]
+                    process = subprocess.run(
+                        whisper_arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        encoding="utf-8", errors="replace", timeout=timeout,
+                        cwd=str(Path(whisper_cli).parent),
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False
+                    )
+                    if process.returncode != 0:
+                        details = (process.stdout or "").strip()[-4000:]
+                        raise RuntimeError("Whisper.cpp a échoué" + (f" : {details}" if details else f" (code {process.returncode})."))
+                    transcript_file = output_base.with_suffix(".txt")
+                    if not transcript_file.is_file():
+                        details = (process.stdout or "").strip()[-1000:]
+                        raise RuntimeError("Whisper.cpp n’a pas produit le fichier de transcription." + (f" {details}" if details else ""))
+                    transcript = transcript_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+            else:
+                self.send({"type": "voice_transcription_start", "content": "Chargement du modèle de transcription llama.cpp…"})
+                if not self._same_model_path(requested_model, self.model_path):
+                    if not self.load_model(requested_model, ngl=ngl, threads=threads,
+                                           context_size=context_size, use_mmap=use_mmap, notify_ui=False):
+                        raise RuntimeError("Impossible de charger le modèle choisi pour la transcription.")
+    
+                with self._server_state_lock:
+                    port = self._server_port if self._server_ready else None
+                if port is None:
+                    raise RuntimeError("Le serveur llama.cpp de transcription n’est pas prêt.")
+    
+                boundary = "----LocalIARunnerVoice" + uuid.uuid4().hex
+                audio_bytes = audio_file.read_bytes()
+                filename = audio_file.name.replace('"', "_").replace("\r", "_").replace("\n", "_")
+                body = b"".join((
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nlocal-model\r\n".encode("ascii"),
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: audio/wav\r\n\r\n".encode("ascii"),
+                    audio_bytes,
+                    f"\r\n--{boundary}--\r\n".encode("ascii")
+                ))
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{int(port)}/v1/audio/transcriptions",
+                    data=body,
+                    method="POST",
+                    headers={
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        "Accept": "application/json"
+                    }
+                )
+                self.send({"type": "voice_transcription_start", "content": "Transcription avec llama.cpp…"})
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    raw = response.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise RuntimeError("La réponse de transcription dépasse 1 Mio.")
+                result = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(result, dict):
+                    transcript = str(result.get("text") or result.get("transcript") or "").strip()
+                elif isinstance(result, str):
+                    transcript = result.strip()
+                if not transcript:
                 raise RuntimeError("Le modèle de transcription n’a renvoyé aucun texte.")
         except urllib.error.HTTPError as error:
             details = error.read(4096).decode("utf-8", errors="replace").strip()
             error_message = f"La transcription llama.cpp a échoué (HTTP {error.code})" + (f" : {details}" if details else ".")
+        except subprocess.TimeoutExpired:
+            error_message = f"La transcription {transcription_engine} a dépassé le délai de {timeout} s."
         except Exception as error:
             error_message = str(error)
         finally:
@@ -8189,7 +8251,8 @@ def main():
                           request.get("threads"),
                           request.get("context_size", 4096),
                           request.get("use_mmap", False),
-                          request.get("timeout_seconds", 900)),
+                          request.get("timeout_seconds", 900),
+                          request.get("transcription_engine", "llama.cpp")),
                     daemon=False
                 )
                 t.start()
