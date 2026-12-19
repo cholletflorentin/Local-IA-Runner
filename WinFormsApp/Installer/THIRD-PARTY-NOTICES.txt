@@ -10,6 +10,11 @@ llama.cpp b12676
   MIT License. See Licenses\llama.cpp-LICENSE.txt.
   LLVM OpenMP runtime license: see llama-bin\LICENSE-LLVM-OpenMP.
 
+whisper.cpp
+  The Windows x64 CPU engine is bundled from the upstream release.
+  MIT License. See Licenses\whisper.cpp-LICENSE.txt.
+  Whisper model files are selected separately by the user and are not bundled.
+
 stable-diffusion.cpp
   Windows x64 Vulkan and CPU engines are bundled from the upstream release.
   See stable-diffusion.cpp.txt and ggml.txt in stable-diffusion.cpp\windows-vulkan
