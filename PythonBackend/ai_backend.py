@@ -3555,7 +3555,7 @@ class LlamaCppBackend:
     def transcribe_voice(self, audio_path, model_path, restore_model_path="", ngl=99,
                          threads=None, context_size=4096, use_mmap=False, timeout=900,
                          transcription_engine="llama.cpp"):
-        """Transcribe with llama.cpp or whisper.cpp without swapping the chat model for Whisper."""
+        """Transcribe through llama.cpp or Whisper.cpp, restoring the chat model afterward."""
         if not self._tts_request_lock.acquire(blocking=False):
             self.send({"type": "voice_transcription_error", "content": "Une autre opération audio est déjà en cours."})
             return
@@ -3581,7 +3581,6 @@ class LlamaCppBackend:
                 raise ValueError("L’enregistrement vocal dépasse la limite de 64 Mio.")
 
             transcription_engine = str(transcription_engine or "llama.cpp").strip().casefold()
-            whisper_engine_active = transcription_engine in ("whisper", "whisper.cpp")
             if transcription_engine in ("whisper", "whisper.cpp"):
                 transcription_engine = "whisper.cpp"
             elif transcription_engine in ("llama", "llama.cpp"):
@@ -3595,6 +3594,11 @@ class LlamaCppBackend:
                 whisper_cli = self._find_whisper_cli()
                 if not whisper_cli:
                     raise FileNotFoundError("whisper-cli est introuvable. Réinstalle l’application ou vérifie le dossier whisper.cpp.")
+                with self._server_state_lock:
+                    chat_model_loaded = self._server_ready
+                if chat_model_loaded:
+                    self.send({"type": "voice_transcription_start", "content": "Libération temporaire de la mémoire du modèle de chat…"})
+                    self.unload_model()
                 self.send({"type": "voice_transcription_start", "content": "Chargement de Whisper.cpp…"})
                 self.send({"type": "voice_transcription_start", "content": "Transcription avec Whisper.cpp…"})
                 whisper_threads = max(1, int(threads or os.cpu_count() or 1))
@@ -3678,7 +3682,7 @@ class LlamaCppBackend:
             except OSError:
                 pass
             try:
-                if (not whisper_engine_active and model_to_restore and Path(model_to_restore).is_file() and
+                if (model_to_restore and Path(model_to_restore).is_file() and
                         not self._same_model_path(model_to_restore, self.model_path)):
                     try:
                         restored = self.load_model(model_to_restore, ngl=ngl, threads=threads,
