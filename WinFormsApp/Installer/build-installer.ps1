@@ -218,7 +218,7 @@ foreach ($whisperRelease in $whisperReleases) {
     }
 }
 if (-not $whisperAsset) {
-    throw 'Aucune release whisper.cpp avec l’archive CPU x64 et son empreinte SHA-256 GitHub n’a été trouvée.'
+    throw "Aucune archive CPU x64 de whisper.cpp avec une empreinte SHA-256 GitHub valide n'a été trouvée."
 }
 $whisperArchive = Join-Path $downloadDir $whisperAsset.Name
 Get-VerifiedDownload -Uri $whisperAsset.Uri -Path $whisperArchive -Sha256 $whisperAsset.Sha256
@@ -227,7 +227,7 @@ New-Item -ItemType Directory -Force -Path $whisperRoot | Out-Null
 Expand-Archive -LiteralPath $whisperArchive -DestinationPath $whisperRoot -Force
 $whisperCli = Get-ChildItem -LiteralPath $whisperRoot -Filter 'whisper-cli.exe' -File -Recurse | Select-Object -First 1
 if (-not $whisperCli) {
-    throw 'whisper-cli.exe est absent de l’archive whisper.cpp.'
+    throw "whisper-cli.exe est absent de l'archive whisper.cpp."
 }
 foreach ($runtimeName in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
     $runtimeSource = Join-Path $systemDirectory $runtimeName
@@ -418,4 +418,4 @@ if (-not (Test-Path -LiteralPath $installerPath)) {
     throw "L'installateur attendu n'a pas été créé: $installerPath"
 }
 $installerInfo = Get-Item -LiteralPath $installerPath
-Write-Host "Installateur prêt: $($installerInfo.FullName) ($([math]::Round($installerInfo.Length / 1MB, 1)) Mo)"
+Write-Host ("Installateur prêt: {0} ({1} Mo)" -f $installerInfo.FullName, [math]::Round($installerInfo.Length / 1MB, 1))
