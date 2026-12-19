@@ -26,6 +26,9 @@ if (-not $artifactRootFull.StartsWith($projectRootFull + '\', [StringComparison]
     throw "Refus de générer le paquet portable hors de $projectRootFull"
 }
 
+$whisperEngineRoot = Join-Path $stageDir 'whisper.cpp\windows-cpu'
+$whisperCli = Get-ChildItem -LiteralPath $whisperEngineRoot -Filter 'whisper-cli.exe' -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+
 if (-not (Test-Path -LiteralPath (Join-Path $stageDir 'Local IA Runner.exe')) -or
     -not (Test-Path -LiteralPath (Join-Path $stageDir 'PythonRuntime\python.exe')) -or
     -not (Test-Path -LiteralPath (Join-Path $stageDir 'PythonBackend\ai_backend.py')) -or
@@ -33,7 +36,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $stageDir 'Local IA Runner.exe')) -o
     -not (Test-Path -LiteralPath (Join-Path $stageDir 'Assets\chat-surface.html')) -or
     -not (Test-Path -LiteralPath (Join-Path $stageDir 'Dependencies\MicrosoftEdgeWebView2Setup.exe')) -or
     -not (Test-Path -LiteralPath (Join-Path $stageDir 'stable-diffusion.cpp\windows-vulkan\sd-server.exe')) -or
-    -not (Test-Path -LiteralPath (Join-Path $stageDir 'stable-diffusion.cpp\windows-cpu\sd-server.exe'))) {
+    -not (Test-Path -LiteralPath (Join-Path $stageDir 'stable-diffusion.cpp\windows-cpu\sd-server.exe')) -or
+    -not $whisperCli) {
     throw "La publication autonome est incomplète : $stageDir"
 }
 
