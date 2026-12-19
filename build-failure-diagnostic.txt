@@ -35,6 +35,6 @@ At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps
 + … Info.FullName) ($([math]::Round($installerInfo.Length / 1MB, 1)) Mo)"
 +                                                                       ~
 The string is missing the terminator: ".
-at <ScriptBlock>, D:\a\_temp\2cae1be4-c613-463e-aa16-b32f1390f4ac.ps1: line 21
+at <ScriptBlock>, D:\a\_temp\3a43b01a-df7c-48b4-a6ef-79ac34a33102.ps1: line 21
 at <ScriptBlock>, <No file>: line 1
 ```
