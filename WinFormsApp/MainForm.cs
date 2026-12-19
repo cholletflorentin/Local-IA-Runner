@@ -1284,9 +1284,13 @@ namespace LocalAIApp
         private void StartVoiceRecording()
         {
             var inputModelPath = (_appSettings.VoiceInputModelPath ?? "").Trim();
-            if (!_currentConversationIsVoice || !File.Exists(inputModelPath))
+            var useWhisperCpp = string.Equals(_appSettings.VoiceInputEngine, "whisper.cpp", StringComparison.OrdinalIgnoreCase);
+            var expectedModelExtension = useWhisperCpp ? ".bin" : ".gguf";
+            if (!_currentConversationIsVoice || !File.Exists(inputModelPath) ||
+                !string.Equals(Path.GetExtension(inputModelPath), expectedModelExtension, StringComparison.OrdinalIgnoreCase))
             {
-                _chatPanel.AddSystemMessage("Choisis un modèle GGUF de transcription vocale dans les paramètres.", MessageType.Warning);
+                var engineName = useWhisperCpp ? "Whisper.cpp (.bin)" : "llama.cpp (.gguf)";
+                _chatPanel.AddSystemMessage($"Choisis un modèle de transcription {engineName} dans les paramètres.", MessageType.Warning);
                 return;
             }
             if (!_isPythonReady || _isGenerating || _isTranscribingVoice || _imageGenerationActive ||
@@ -1454,12 +1458,16 @@ namespace LocalAIApp
             }
             _voiceTranscriptionAudioPath = audioPath;
             _isTranscribingVoice = true;
-            _inputPanel.SetVoiceProcessing(true, "Transcription de l’audio…");
-            _statusBar.SetStatus("Transcription vocale avec llama.cpp…", StatusType.Info);
+            var transcriptionEngine = string.Equals(_appSettings.VoiceInputEngine, "whisper.cpp", StringComparison.OrdinalIgnoreCase)
+                ? "whisper.cpp"
+                : "llama.cpp";
+            _inputPanel.SetVoiceProcessing(true, $"Transcription avec {transcriptionEngine}…");
+            _statusBar.SetStatus($"Transcription vocale avec {transcriptionEngine}…", StatusType.Info);
             var request = new
             {
                 type = "transcribe_voice",
                 audio_path = audioPath,
+                transcription_engine = transcriptionEngine,
                 model_path = _appSettings.VoiceInputModelPath,
                 restore_model_path = _selectedModelPath,
                 ngl = _appSettings.Ngl,
@@ -5997,6 +6005,7 @@ namespace LocalAIApp
         public string DefaultOmniModelPath { get; set; } = "";
         public string LlamaCppVoice { get; set; } = "";
         public string VoiceInputModelPath { get; set; } = "";
+        public string VoiceInputEngine { get; set; } = "llama.cpp";
         public string VoiceOutputModelPath { get; set; } = "";
         public bool KeepChatModelLoadedForOmni { get; set; } = false;
         public bool VoiceChatEnabled { get; set; } = true;
@@ -8451,6 +8460,7 @@ namespace LocalAIApp
         private ModernTextBox _defaultTextModelPathTextBox = null!;
         private ModernTextBox _defaultImageModelPathTextBox = null!;
         private ModernTextBox _defaultOmniModelPathTextBox = null!;
+        private ComboBox _voiceInputEngineComboBox = null!;
         private ModernTextBox _voiceInputModelPathTextBox = null!;
         private ModernTextBox _voiceOutputModelPathTextBox = null!;
         private CheckBox _enableVoiceChatCheckBox = null!;
@@ -8517,6 +8527,9 @@ namespace LocalAIApp
                 DefaultOmniModelPath = currentSettings.DefaultOmniModelPath ?? "",
                 LlamaCppVoice = currentSettings.LlamaCppVoice ?? "",
                 VoiceInputModelPath = currentSettings.VoiceInputModelPath ?? "",
+                VoiceInputEngine = string.Equals(currentSettings.VoiceInputEngine, "whisper.cpp", StringComparison.OrdinalIgnoreCase)
+                    ? "whisper.cpp"
+                    : "llama.cpp",
                 VoiceOutputModelPath = currentSettings.VoiceOutputModelPath ?? "",
                 KeepChatModelLoadedForOmni = currentSettings.KeepChatModelLoadedForOmni,
                 VoiceChatEnabled = currentSettings.VoiceChatEnabled,
@@ -8777,13 +8790,29 @@ namespace LocalAIApp
                 editorBelowTitle: true,
                 height: 108));
 
+            _voiceInputEngineComboBox = new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = ThemeColors.CodeBackground,
+                ForeColor = ThemeColors.TextPrimary,
+                Font = new Font("Segoe UI", 9.5f)
+            };
+            _voiceInputEngineComboBox.Items.AddRange(new object[] { "llama.cpp", "whisper.cpp" });
+            content.Controls.Add(CreateSettingCard(
+                "Moteur de transcription vocale",
+                "llama.cpp utilise un modèle GGUF compatible. Whisper.cpp utilise un modèle Whisper au format GGML .bin. Les deux moteurs transcrivent localement; le modèle qui répond au chat reste indépendant.",
+                _voiceInputEngineComboBox,
+                editorBelowTitle: true,
+                height: 108));
+
             _voiceInputModelPathTextBox = CreateModelPathTextBox();
             content.Controls.Add(CreateSettingCard(
                 "Modèle d’entrée vocal (transcription)",
-                "GGUF llama.cpp compatible avec l’entrée audio; certains modèles exigent leur fichier mmproj à côté du GGUF. Tous les GGUF ne savent pas transcrire. Laisse vide pour écrire au clavier. Le modèle de réponse reste celui choisi dans la liste.",
+                "Choisis un modèle GGUF compatible avec llama.cpp ou un modèle Whisper.cpp au format .bin selon le moteur sélectionné. Le modèle de réponse reste celui choisi dans la liste.",
                 CreateModelPathPicker(_voiceInputModelPathTextBox, BrowseVoiceInputModel),
                 editorBelowTitle: true,
-                height: 128));
+                height: 116));
 
             _voiceOutputModelPathTextBox = CreateModelPathTextBox();
             content.Controls.Add(CreateSettingCard(
@@ -9382,12 +9411,20 @@ namespace LocalAIApp
 
         private void BrowseVoiceInputModel(object? sender, EventArgs e)
         {
+            var whisperEngine = string.Equals(_voiceInputEngineComboBox.SelectedItem?.ToString(), "whisper.cpp", StringComparison.OrdinalIgnoreCase);
+            var configuredPath = _voiceInputModelPathTextBox.Text.Trim();
+            var expectedExtension = whisperEngine ? ".bin" : ".gguf";
             using var dialog = new OpenFileDialog
             {
-                Title = "Choisir le modèle GGUF de transcription vocale",
-                Filter = "Modèles GGUF (*.gguf)|*.gguf|Tous les fichiers (*.*)|*.*",
+                Title = whisperEngine ? "Choisir un modèle Whisper.cpp" : "Choisir un modèle GGUF de transcription vocale",
+                Filter = whisperEngine
+                    ? "Modèles Whisper GGML (*.bin)|*.bin|Tous les fichiers (*.*)|*.*"
+                    : "Modèles GGUF (*.gguf)|*.gguf|Tous les fichiers (*.*)|*.*",
                 CheckFileExists = true,
-                FileName = File.Exists(_voiceInputModelPathTextBox.Text) ? _voiceInputModelPathTextBox.Text : ""
+                FileName = File.Exists(configuredPath) &&
+                    string.Equals(Path.GetExtension(configuredPath), expectedExtension, StringComparison.OrdinalIgnoreCase)
+                        ? configuredPath
+                        : ""
             };
             if (dialog.ShowDialog(this) == DialogResult.OK)
                 _voiceInputModelPathTextBox.Text = dialog.FileName;
@@ -9477,6 +9514,9 @@ namespace LocalAIApp
             _defaultImageModelPathTextBox.Text = Settings.DefaultImageModelPath ?? "";
             _defaultOmniModelPathTextBox.Text = Settings.DefaultOmniModelPath ?? "";
             _voiceInputModelPathTextBox.Text = Settings.VoiceInputModelPath ?? "";
+            _voiceInputEngineComboBox.SelectedItem = string.Equals(Settings.VoiceInputEngine, "whisper.cpp", StringComparison.OrdinalIgnoreCase)
+                ? "whisper.cpp"
+                : "llama.cpp";
             _voiceOutputModelPathTextBox.Text = Settings.VoiceOutputModelPath ?? "";
             var configuredVoice = (Settings.LlamaCppVoice ?? "").Trim();
             if (configuredVoice.Length > 0 && !_llamaCppVoiceComboBox.Items.Contains(configuredVoice))
@@ -9541,6 +9581,9 @@ namespace LocalAIApp
             Settings.DefaultImageModelPath = _defaultImageModelPathTextBox.Text.Trim();
             Settings.DefaultOmniModelPath = _defaultOmniModelPathTextBox.Text.Trim();
             Settings.VoiceInputModelPath = _voiceInputModelPathTextBox.Text.Trim();
+            Settings.VoiceInputEngine = string.Equals(_voiceInputEngineComboBox.SelectedItem?.ToString(), "whisper.cpp", StringComparison.OrdinalIgnoreCase)
+                ? "whisper.cpp"
+                : "llama.cpp";
             Settings.VoiceOutputModelPath = _voiceOutputModelPathTextBox.Text.Trim();
             Settings.LlamaCppVoice = string.Equals(
                 _llamaCppVoiceComboBox.SelectedItem?.ToString(),
