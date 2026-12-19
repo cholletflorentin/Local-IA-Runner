@@ -1,76 +1,40 @@
 ## Build failure details
 
 ```text
-At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:216 char:10
-+         'User-Agent' = 'LocalIARunner-build'
-+          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Unexpected token 'User-Agent' = 'LocalIARunner-build'
-        'Accept' = 'application/vnd.github+json'
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
-        $sdApiHeaders.Authorization = "Bearer $env:GH_TOKEN"
-    }
-    $sdReleases = Invoke-RestMethod `
-        -Uri 'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases?per_page=20' `
-        -Headers $sdApiHeaders
-}
-catch {
-    $sdApiError = $_.Exception.Message
-}
-$sdRelease = $null
-$sdAssets = @{}
-foreach ($candidateRelease in $sdReleases) {
-    $vulkanAsset = $candidateRelease.assets |
-        Where-Object { $_.name -match '^sd-.*-bin-win-vulkan-x64\.zip$' } |
-        Select-Object -First 1
-    $cpuAsset = $candidateRelease.assets |
-        Where-Object { $_.name -match '^sd-.*-bin-win-cpu-x64\.zip$' } |
-        Select-Object -First 1
-    if ($vulkanAsset -and $cpuAsset) {
-        $sdRelease = $candidateRelease
-        $sdAssets = @{ vulkan = $vulkanAsset; cpu = $cpuAsset }
-        break
-    }
-}
+At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:221 char:46
++     throw 'Aucune release whisper.cpp avec l’archive CPU x64 et son e …
++                                              ~~~~~~~
+Unexpected token 'archive' in expression or statement.
 
-if (-not $sdRelease) {
-    if ($sdApiError) {
-        Write-Warning "GitHub ne fournit pas les métadonnées de release ($sdApiError). Recherche d'une' in expression or statement.
+At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:230 char:44
++     throw 'whisper-cli.exe est absent de l’archive whisper.cpp.'
++                                            ~~~~~~~
+Unexpected token 'archive' in expression or statement.
 
-At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:216 char:10
-+         'User-Agent' = 'LocalIARunner-build'
-+          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Missing closing ')' after expression in 'if' statement.
-
-At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:392 char:109
+At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:421 char:109
 + … Info.FullName) ($([math]::Round($installerInfo.Length / 1MB, 1)) Mo)"
 +                                                                    ~~
 Unexpected token 'Mo' in expression or statement.
 
-At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:392 char:108
+At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:421 char:108
 + … Info.FullName) ($([math]::Round($installerInfo.Length / 1MB, 1)) Mo)"
 +                                                                   ~
 Missing closing ')' in expression.
 
-At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:205 char:47
-+ foreach ($whisperRelease in $whisperReleases) {
-+                                               ~
+At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:229 char:23
++ if (-not $whisperCli) {
++                       ~
 Missing closing '}' in statement block or type definition.
 
-At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:392 char:111
+At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:421 char:111
 + … Info.FullName) ($([math]::Round($installerInfo.Length / 1MB, 1)) Mo)"
 +                                                                      ~
 Unexpected token ')' in expression or statement.
 
-At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:417 char:16
-+         throw "Dépendance MSVC manquante pour whisper.cpp sur la mach …
-+                ~~~~~~~~~~
-Unexpected token 'Dépendance' in expression or statement.
-
-At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:599 char:36
-+     throw "L'installateur attendu n'a pas été créé: $installerPath"
-+                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-The string is missing the terminator: '.
-at <ScriptBlock>, D:\a\_temp\54849d6f-97ee-4d80-b7e6-0d6c0541b387.ps1: line 21
+At D:\a\Local-IA-Runner\Local-IA-Runner\WinFormsApp\Installer\build-installer.ps1:421 char:112
++ … Info.FullName) ($([math]::Round($installerInfo.Length / 1MB, 1)) Mo)"
++                                                                       ~
+The string is missing the terminator: ".
+at <ScriptBlock>, D:\a\_temp\2cae1be4-c613-463e-aa16-b32f1390f4ac.ps1: line 21
 at <ScriptBlock>, <No file>: line 1
 ```
